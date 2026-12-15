@@ -1,4 +1,5 @@
 import { FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision';
+import { fetchCachedAssetWithRace, formatMB } from './fastAssetLoader';
 import { OneEuroFilter, OneEuroFilter2D } from './filters';
 import { RtmPoseHandEngine, type RtmHandDetection } from './rtmposeEngine';
 import type {
@@ -8,6 +9,7 @@ import type {
   CameraStatus,
   HandModelMode,
   Landmark2D,
+  ModelLoadProgress,
   PinchState,
   TrackedHand,
 } from './types';
@@ -134,8 +136,22 @@ export class HandTracker {
   private lastPlayRetryMs = 0;
   private mpDetectFailCount = 0;
   private mpCpuFallbackStarted = false;
-  private mpModelBytesPromise: Promise<Uint8Array> | null = null;
-  private mpProgressPct = 0;
+  private mpAssetsPromise: Promise<{
+    modelBytes: Uint8Array;
+    wasmBytes: Uint8Array;
+    wasmJsBytes: Uint8Array;
+    allCached: boolean;
+  }> | null = null;
+  private mpBlobUrls: string[] = [];
+  private modelProgress: ModelLoadProgress = {
+    state: 'idle',
+    pct: 0,
+    loadedBytes: 0,
+    totalBytes: 0,
+    label: '准备加载 2D 手部识别引擎…',
+    engineName: 'RTMPose-Hand5',
+  };
+  private modelProgressListeners: Array<(p: ModelLoadProgress) => void> = [];
   private slots: HandSlot[] = [createHandSlot('hand-0'), createHandSlot('hand-1')];
   private status: CameraStatus = { state: 'idle', message: '等待启动摄像头' };
   private statusListeners: Array<(status: CameraStatus) => void> = [];
@@ -162,6 +178,20 @@ export class HandTracker {
     this.video = videoElement;
     this.requestedModel = initialModel;
     this.activeEngine = initialModel;
+    this.modelProgress = {
+      state: 'idle',
+      pct: 0,
+      loadedBytes: 0,
+      totalBytes: initialModel === 'mediapipe' ? 22_200_000 : 32_730_000,
+      label: '准备加载 2D 手部识别引擎…',
+      engineName: initialModel === 'mediapipe' ? 'MediaPipe' : 'RTMPose-Hand5',
+    };
+
+    this.rtmEngine.onProgress((p) => {
+      if (this.requestedModel === 'rtmpose') {
+        this.emitModelProgress(p);
+      }
+    });
 
     // Hot-plug detection for external USB cameras / capture devices
     if (navigator.mediaDevices && typeof navigator.mediaDevices.addEventListener === 'function') {
@@ -233,6 +263,30 @@ export class HandTracker {
     return () => {
       this.deviceListeners = this.deviceListeners.filter((fn) => fn !== cb);
     };
+  }
+
+  public getModelProgress(): ModelLoadProgress {
+    return { ...this.modelProgress };
+  }
+
+  public onModelProgress(cb: (p: ModelLoadProgress) => void): () => void {
+    this.modelProgressListeners.push(cb);
+    cb({ ...this.modelProgress });
+    return () => {
+      this.modelProgressListeners = this.modelProgressListeners.filter((fn) => fn !== cb);
+    };
+  }
+
+  private emitModelProgress(next: ModelLoadProgress): void {
+    const pct = Math.max(0, Math.min(100, Math.round(next.pct)));
+    const prev = this.modelProgress;
+    if (pct === prev.pct && next.state === prev.state && next.label === prev.label) {
+      return;
+    }
+    this.modelProgress = { ...next, pct };
+    for (const cb of this.modelProgressListeners) {
+      cb({ ...this.modelProgress });
+    }
   }
 
   private setStatus(next: CameraStatus): void {
@@ -327,8 +381,8 @@ export class HandTracker {
   }
 
   /**
-   * Immediately prefetches AI model weights into persistent Cache API at page boot
-   * (zero WASM RAM spike on mobile; full WASM session warmup on desktop).
+   * Immediately prefetches ALL AI assets (WASM + JS + model weights) into Cache API at page boot
+   * using Multi-CDN Racing so by the time the player clicks Start it's already mostly/fully loaded!
    */
   public preloadModel(): void {
     if (this.requestedModel === 'rtmpose') {
@@ -340,8 +394,7 @@ export class HandTracker {
         });
       }
     } else {
-      // MediaPipe: prefetch 7.5MB model binary into Cache API immediately on BOTH mobile & desktop!
-      void this.prefetchMediaPipeModel().catch(() => {});
+      void this.prefetchMediaPipeAssets().catch(() => {});
       if (!isMobileBrowser()) {
         void this.ensureMediaPipeLandmarker().catch(() => {});
       }
@@ -356,140 +409,163 @@ export class HandTracker {
 
     if (this.stream && this.stream.active && !this.mouseFallback) {
       await this.ensureSelectedModelReady();
+    } else {
+      this.preloadModel();
     }
   }
 
-  private getMediaPipeSources(): Array<{ wasmPath: string; modelPath: string }> {
+  private getMediaPipeAssetUrls(): {
+    modelUrls: string[];
+    wasmUrls: string[];
+    wasmJsUrls: string[];
+    wasmDirFallbacks: string[];
+  } {
     const baseUrl = new URL('./', window.location.href).href;
-    const localSrc = {
-      wasmPath: `${baseUrl}mediapipe/wasm`,
-      modelPath: `${baseUrl}mediapipe/hand_landmarker.task`,
-    };
-    const fastlyCdn = {
-      wasmPath: 'https://fastly.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.34/wasm',
-      modelPath: 'https://fastly.jsdelivr.net/gh/fruitrabbit/pop-balloon-smash@gh-pages/mediapipe/hand_landmarker.task',
-    };
-    const jsdelivrCdn = {
-      wasmPath: 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.34/wasm',
-      modelPath: 'https://cdn.jsdelivr.net/gh/fruitrabbit/pop-balloon-smash@gh-pages/mediapipe/hand_landmarker.task',
-    };
+    const localModel = `${baseUrl}mediapipe/hand_landmarker.task`;
+    const localWasm = `${baseUrl}mediapipe/wasm/vision_wasm_internal.wasm`;
+    const localWasmJs = `${baseUrl}mediapipe/wasm/vision_wasm_internal.js`;
+    const localWasmDir = `${baseUrl}mediapipe/wasm`;
 
-    // Same-origin FIRST: zero CORS / ITP issues and reuses existing HTTP/2 connection on iPhone Safari!
-    return [localSrc, fastlyCdn, jsdelivrCdn];
+    const fastlyModel =
+      'https://fastly.jsdelivr.net/gh/fruitrabbit/pop-balloon-smash@gh-pages/mediapipe/hand_landmarker.task';
+    const gcoreModel =
+      'https://gcore.jsdelivr.net/gh/fruitrabbit/pop-balloon-smash@gh-pages/mediapipe/hand_landmarker.task';
+    const jsdModel =
+      'https://cdn.jsdelivr.net/gh/fruitrabbit/pop-balloon-smash@gh-pages/mediapipe/hand_landmarker.task';
+
+    const npmWasm =
+      'https://registry.npmmirror.com/@mediapipe/tasks-vision/0.10.34/files/wasm/vision_wasm_internal.wasm';
+    const fastlyWasm =
+      'https://fastly.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.34/wasm/vision_wasm_internal.wasm';
+    const gcoreWasm =
+      'https://gcore.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.34/wasm/vision_wasm_internal.wasm';
+    const jsdWasm =
+      'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.34/wasm/vision_wasm_internal.wasm';
+
+    const npmWasmJs =
+      'https://registry.npmmirror.com/@mediapipe/tasks-vision/0.10.34/files/wasm/vision_wasm_internal.js';
+    const fastlyWasmJs =
+      'https://fastly.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.34/wasm/vision_wasm_internal.js';
+    const gcoreWasmJs =
+      'https://gcore.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.34/wasm/vision_wasm_internal.js';
+    const jsdWasmJs =
+      'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.34/wasm/vision_wasm_internal.js';
+
+    const isGitHubPages = window.location.hostname.endsWith('.github.io');
+    if (isGitHubPages) {
+      return {
+        modelUrls: [fastlyModel, gcoreModel, localModel, jsdModel],
+        wasmUrls: [fastlyWasm, npmWasm, localWasm, gcoreWasm, jsdWasm],
+        wasmJsUrls: [fastlyWasmJs, npmWasmJs, localWasmJs, gcoreWasmJs, jsdWasmJs],
+        wasmDirFallbacks: [
+          localWasmDir,
+          'https://fastly.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.34/wasm',
+          'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.34/wasm',
+        ],
+      };
+    }
+
+    return {
+      modelUrls: [localModel, fastlyModel],
+      wasmUrls: [localWasm, fastlyWasm],
+      wasmJsUrls: [localWasmJs, fastlyWasmJs],
+      wasmDirFallbacks: [localWasmDir, 'https://fastly.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.34/wasm'],
+    };
   }
 
   /**
-   * Downloads MediaPipe hand_landmarker.task (7.5 MB) with persistent Cache API storage,
-   * strict AbortController timeouts, and live percentage progress for mobile & desktop.
+   * Downloads MediaPipe hand_landmarker.task + vision_wasm_internal.wasm + vision_wasm_internal.js
+   * ALL 3 IN PARALLEL with Multi-CDN Racing and persistent Cache API storage!
    */
-  private prefetchMediaPipeModel(onProgress?: (pct: number) => void): Promise<Uint8Array> {
-    if (this.mpModelBytesPromise) {
-      if (onProgress && this.mpProgressPct > 0) onProgress(this.mpProgressPct);
-      return this.mpModelBytesPromise;
-    }
+  private prefetchMediaPipeAssets(): Promise<{
+    modelBytes: Uint8Array;
+    wasmBytes: Uint8Array;
+    wasmJsBytes: Uint8Array;
+    allCached: boolean;
+  }> {
+    if (this.mpAssetsPromise) return this.mpAssetsPromise;
 
-    const sources = this.getMediaPipeSources().map((s) => s.modelPath);
-    const cacheName = 'pop-balloon-mp-models-v1';
-    const cacheKey = '/cache/hand_landmarker_v1.task';
-    const expectedBytes = 7_820_000;
+    const { modelUrls, wasmUrls, wasmJsUrls } = this.getMediaPipeAssetUrls();
+    let modelLoaded = 0;
+    let modelTotal = 7_819_105;
+    let wasmLoaded = 0;
+    let wasmTotal = 14_750_000;
+    let jsLoaded = 0;
+    let jsTotal = 337_000;
+    let modelCached = false;
+    let wasmCached = false;
+    let jsCached = false;
 
-    this.mpModelBytesPromise = (async () => {
-      let cache: Cache | null = null;
-      try {
-        if (typeof caches !== 'undefined') {
-          cache = await caches.open(cacheName);
-          const cached = await cache.match(cacheKey);
-          if (cached && cached.ok) {
-            const buf = new Uint8Array(await cached.arrayBuffer());
-            if (buf.byteLength > 500_000) {
-              this.mpProgressPct = 95;
-              onProgress?.(95);
-              return buf;
-            }
-          }
-        }
-      } catch {
-        cache = null;
-      }
+    const updateProgress = () => {
+      const total = modelTotal + wasmTotal + jsTotal;
+      const loaded = modelLoaded + wasmLoaded + jsLoaded;
+      const pct = Math.min(88, (loaded / Math.max(1, total)) * 88);
+      const fromCache = modelCached && wasmCached && jsCached;
+      this.emitModelProgress({
+        state: 'downloading',
+        pct,
+        loadedBytes: loaded,
+        totalBytes: total,
+        label: fromCache
+          ? '已命中本地缓存，正在唤醒手部引擎…'
+          : `正在下载轻量手部模型 (${formatMB(loaded)} / ${formatMB(total)})`,
+        engineName: 'MediaPipe',
+        fromCache,
+      });
+    };
 
-      let lastErr: unknown = null;
-      for (const url of sources) {
-        const isSameOrigin = url.startsWith(window.location.origin);
-        const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-        let timeoutId = window.setTimeout(() => controller?.abort(), isSameOrigin ? 20000 : 8000);
-        const bumpWatchdog = () => {
-          window.clearTimeout(timeoutId);
-          timeoutId = window.setTimeout(() => controller?.abort(), 12000);
-        };
-        try {
-          const resp = await fetch(url, {
-            mode: isSameOrigin ? 'same-origin' : 'cors',
-            signal: controller?.signal,
-          });
-          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-          bumpWatchdog();
-          const contentLen = Number(resp.headers.get('content-length') || 0);
-          const total = contentLen > 0 ? contentLen : expectedBytes;
+    updateProgress();
 
-          let bytes: Uint8Array;
-          if (resp.body && typeof resp.body.getReader === 'function') {
-            const reader = resp.body.getReader();
-            const chunks: Uint8Array[] = [];
-            let loaded = 0;
-            while (true) {
-              const { done, value } = await reader.read();
-              if (done) break;
-              bumpWatchdog();
-              if (value) {
-                chunks.push(value);
-                loaded += value.byteLength;
-                const pct = Math.min(92, Math.round((loaded / Math.max(total, loaded)) * 92));
-                if (pct !== this.mpProgressPct) {
-                  this.mpProgressPct = pct;
-                  onProgress?.(pct);
-                }
-              }
-            }
-            bytes = new Uint8Array(loaded);
-            let offset = 0;
-            for (const c of chunks) {
-              bytes.set(c, offset);
-              offset += c.byteLength;
-            }
-          } else {
-            bytes = new Uint8Array(await resp.arrayBuffer());
-            this.mpProgressPct = 92;
-            onProgress?.(92);
-          }
-          window.clearTimeout(timeoutId);
+    this.mpAssetsPromise = Promise.all([
+      fetchCachedAssetWithRace({
+        cacheKey: '/ai-cache/hand_landmarker_v1.task',
+        urls: modelUrls,
+        expectedBytes: modelTotal,
+        minValidBytes: 500_000,
+        onProgress: (p) => {
+          modelLoaded = p.loaded;
+          modelTotal = p.total;
+          modelCached = p.fromCache;
+          updateProgress();
+        },
+      }),
+      fetchCachedAssetWithRace({
+        cacheKey: '/ai-cache/mp_vision_wasm_internal_0.10.34.wasm',
+        urls: wasmUrls,
+        expectedBytes: wasmTotal,
+        minValidBytes: 1_000_000,
+        onProgress: (p) => {
+          wasmLoaded = p.loaded;
+          wasmTotal = p.total;
+          wasmCached = p.fromCache;
+          updateProgress();
+        },
+      }),
+      fetchCachedAssetWithRace({
+        cacheKey: '/ai-cache/mp_vision_wasm_internal_0.10.34.js',
+        urls: wasmJsUrls,
+        expectedBytes: jsTotal,
+        minValidBytes: 20_000,
+        onProgress: (p) => {
+          jsLoaded = p.loaded;
+          jsTotal = p.total;
+          jsCached = p.fromCache;
+          updateProgress();
+        },
+      }),
+    ])
+      .then(([m, w, j]) => ({
+        modelBytes: m.bytes,
+        wasmBytes: w.bytes,
+        wasmJsBytes: j.bytes,
+        allCached: m.fromCache && w.fromCache && j.fromCache,
+      }))
+      .catch((err) => {
+        this.mpAssetsPromise = null;
+        throw err;
+      });
 
-          if (bytes.byteLength < 500_000) throw new Error('Truncated MediaPipe model');
-
-          if (cache) {
-            try {
-              const copy = new Uint8Array(bytes.byteLength);
-              copy.set(bytes);
-              await cache.put(
-                cacheKey,
-                new Response(copy.buffer, { headers: { 'Content-Type': 'application/octet-stream' } })
-              );
-            } catch {
-              // ignore quota errors
-            }
-          }
-          return bytes;
-        } catch (err) {
-          window.clearTimeout(timeoutId);
-          lastErr = err;
-        }
-      }
-      throw lastErr ?? new Error('Unable to download MediaPipe model');
-    })().catch((err) => {
-      this.mpModelBytesPromise = null;
-      throw err;
-    });
-
-    return this.mpModelBytesPromise;
+    return this.mpAssetsPromise;
   }
 
   private async ensureMediaPipeLandmarker(forceCpu = false): Promise<'GPU' | 'CPU'> {
@@ -497,33 +573,74 @@ export class HandTracker {
     if (this.landmarkerPromise && !forceCpu) return this.landmarkerPromise;
 
     const promise = (async () => {
-      const modelBytes = await this.prefetchMediaPipeModel((pct) => {
-        if (this.status.state === 'loading') {
-          this.setStatus({
-            state: 'loading',
-            message: `📷 摄像头已开启 · 正在加载手部识别模型 ${pct}%…`,
-          });
-        }
+      const { modelBytes, wasmBytes, wasmJsBytes, allCached } = await this.prefetchMediaPipeAssets();
+      const totalBytes = modelBytes.byteLength + wasmBytes.byteLength + wasmJsBytes.byteLength;
+
+      this.emitModelProgress({
+        state: 'compiling',
+        pct: 92,
+        loadedBytes: totalBytes,
+        totalBytes,
+        label: '正在编译 MediaPipe 手部识别引擎…',
+        engineName: 'MediaPipe',
+        fromCache: allCached,
       });
 
-      const sources = this.getMediaPipeSources();
+      const opts = {
+        runningMode: 'VIDEO' as const,
+        numHands: 2,
+        minHandDetectionConfidence: 0.26,
+        minHandPresenceConfidence: 0.26,
+        minTrackingConfidence: 0.24,
+      };
+      const delegates: Array<'GPU' | 'CPU'> = forceCpu ? ['CPU'] : ['GPU', 'CPU'];
+
+      // Fast path: create local Blob URLs from our pre-fetched + cached WASM & JS (ZERO extra network!)
       let lastErr: unknown = null;
+      try {
+        const jsBlobUrl = URL.createObjectURL(new Blob([wasmJsBytes.slice().buffer], { type: 'application/javascript' }));
+        const wasmBlobUrl = URL.createObjectURL(new Blob([wasmBytes.slice().buffer], { type: 'application/wasm' }));
+        this.mpBlobUrls.push(jsBlobUrl, wasmBlobUrl);
+        const cachedVision = {
+          wasmLoaderPath: jsBlobUrl,
+          wasmBinaryPath: wasmBlobUrl,
+        };
 
-      for (const src of sources) {
+        for (const delegate of delegates) {
+          try {
+            const bufCopy = new Uint8Array(modelBytes.byteLength);
+            bufCopy.set(modelBytes);
+            this.landmarker = await HandLandmarker.createFromOptions(cachedVision, {
+              baseOptions: { modelAssetBuffer: bufCopy, delegate },
+              ...opts,
+            });
+            this.activeDelegate = delegate;
+            this.mpDetectFailCount = 0;
+            this.emitModelProgress({
+              state: 'ready',
+              pct: 100,
+              loadedBytes: totalBytes,
+              totalBytes,
+              label: allCached ? 'MediaPipe 已缓存秒开！' : `MediaPipe ${delegate} 已就绪！`,
+              engineName: 'MediaPipe',
+              fromCache: allCached,
+            });
+            return delegate;
+          } catch (delErr) {
+            lastErr = delErr;
+          }
+        }
+      } catch (blobErr) {
+        lastErr = blobErr;
+      }
+
+      // Safe fallback: standard FilesetResolver (for non-SIMD legacy browsers)
+      const { wasmDirFallbacks } = this.getMediaPipeAssetUrls();
+      for (const wasmDir of wasmDirFallbacks) {
         try {
-          const vision = await FilesetResolver.forVisionTasks(src.wasmPath);
-          const opts = {
-            runningMode: 'VIDEO' as const,
-            numHands: 2,
-            minHandDetectionConfidence: 0.26,
-            minHandPresenceConfidence: 0.26,
-            minTrackingConfidence: 0.24,
-          };
-
-          const delegates: Array<'GPU' | 'CPU'> = forceCpu ? ['CPU'] : ['GPU', 'CPU'];
+          const vision = await FilesetResolver.forVisionTasks(wasmDir);
           for (const delegate of delegates) {
             try {
-              // Pass a fresh copy of modelBytes since MediaPipe transfers/detaches the ArrayBuffer!
               const bufCopy = new Uint8Array(modelBytes.byteLength);
               bufCopy.set(modelBytes);
               this.landmarker = await HandLandmarker.createFromOptions(vision, {
@@ -532,6 +649,15 @@ export class HandTracker {
               });
               this.activeDelegate = delegate;
               this.mpDetectFailCount = 0;
+              this.emitModelProgress({
+                state: 'ready',
+                pct: 100,
+                loadedBytes: totalBytes,
+                totalBytes,
+                label: `MediaPipe ${delegate} 已就绪！`,
+                engineName: 'MediaPipe',
+                fromCache: allCached,
+              });
               return delegate;
             } catch (delErr) {
               lastErr = delErr;
@@ -541,9 +667,18 @@ export class HandTracker {
           lastErr = err;
         }
       }
+
       throw lastErr ?? new Error('Unable to load MediaPipe HandLandmarker');
     })().catch((err) => {
       this.landmarkerPromise = null;
+      this.emitModelProgress({
+        state: 'error',
+        pct: this.modelProgress.pct,
+        loadedBytes: this.modelProgress.loadedBytes,
+        totalBytes: this.modelProgress.totalBytes,
+        label: '手部识别模型加载失败，请重试或使用触屏模式',
+        engineName: 'MediaPipe',
+      });
       throw err;
     });
 
@@ -552,61 +687,39 @@ export class HandTracker {
   }
 
   private async ensureSelectedModelReady(): Promise<{ engineLabel: string; delegate: 'GPU' | 'CPU' }> {
-    if (this.requestedModel === 'rtmpose') {
-      let unsubProgress: (() => void) | null = null;
-      if (!this.rtmEngine.isReady()) {
-        const initPct = this.rtmEngine.getProgressPct();
+    const unsubStatusMirror = this.onModelProgress((p) => {
+      if (this.status.state === 'loading' && (p.state === 'downloading' || p.state === 'compiling')) {
         this.setStatus({
           state: 'loading',
-          message:
-            initPct > 0
-              ? `正在加载手套增强识别模型 ${initPct}%（首次下载后自动本地缓存）…`
-              : '正在加载手套增强识别模型（首次下载后自动本地缓存）…',
-        });
-        unsubProgress = this.rtmEngine.onProgress((pct) => {
-          if (this.status.state === 'loading') {
-            this.setStatus({
-              state: 'loading',
-              message:
-                pct >= 93
-                  ? '正在初始化 2D 手部识别引擎…'
-                  : `正在加载手套增强识别模型 ${pct}%（之后自动缓存秒开）…`,
-            });
-          }
+          message: `📷 摄像头已开启 · ${p.label} (${p.pct}%)`,
         });
       }
-      try {
-        await this.rtmEngine.init();
-        unsubProgress?.();
-        this.activeEngine = 'rtmpose';
-        return { engineLabel: 'RTMPose-Hand5', delegate: 'CPU' };
-      } catch {
-        unsubProgress?.();
-        // Automatic seamless fallback to glove-tuned MediaPipe if ONNX WASM fails
-        this.setStatus({
-          state: 'loading',
-          message: '正在切换至 MediaPipe 轻量手部识别模型…',
-        });
+    });
+
+    try {
+      if (this.requestedModel === 'rtmpose') {
+        try {
+          await this.rtmEngine.init();
+          this.activeEngine = 'rtmpose';
+          return { engineLabel: 'RTMPose-Hand5', delegate: 'CPU' };
+        } catch {
+          this.setStatus({
+            state: 'loading',
+            message: '正在切换至 MediaPipe 轻量手部识别模型…',
+          });
+          const delegate = await this.ensureMediaPipeLandmarker();
+          this.activeEngine = 'mediapipe';
+          return { engineLabel: `MediaPipe ${delegate}`, delegate };
+        }
+      } else {
         const delegate = await this.ensureMediaPipeLandmarker();
         this.activeEngine = 'mediapipe';
         return { engineLabel: `MediaPipe ${delegate}`, delegate };
       }
-    } else {
-      if (!this.landmarker) {
-        this.setStatus({
-          state: 'loading',
-          message:
-            this.mpProgressPct > 0
-              ? `📷 摄像头已开启 · 正在加载手部识别模型 ${this.mpProgressPct}%…`
-              : '📷 摄像头已开启 · 正在加载手部识别模型…',
-        });
-      }
-      const delegate = await this.ensureMediaPipeLandmarker();
-      this.activeEngine = 'mediapipe';
-      return { engineLabel: `MediaPipe ${delegate}`, delegate };
+    } finally {
+      unsubStatusMirror();
     }
   }
-
   /**
    * Starts webcam (using optional preferred CameraSelection) + selected AI Hand Model.
    */

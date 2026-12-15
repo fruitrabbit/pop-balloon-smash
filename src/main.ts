@@ -111,6 +111,15 @@ const btnStartCamera = el<HTMLButtonElement>('btn-start-camera');
 const btnStartMouse = el<HTMLButtonElement>('btn-start-mouse');
 const btnOpenLeaderboard = el<HTMLButtonElement>('btn-open-leaderboard');
 const standbyBest = el<HTMLElement>('standby-best');
+const standbyModelProgress = el<HTMLElement>('standby-model-progress');
+const standbyProgressLabel = el<HTMLElement>('standby-progress-label');
+const standbyProgressPct = el<HTMLElement>('standby-progress-pct');
+const standbyProgressFill = el<HTMLElement>('standby-progress-fill');
+const modelLoadingCard = el<HTMLElement>('model-loading-card');
+const modelLoaderTitle = el<HTMLElement>('model-loader-title');
+const modelLoaderPct = el<HTMLElement>('model-loader-pct');
+const modelLoaderFill = el<HTMLElement>('model-loader-fill');
+const modelLoaderSub = el<HTMLElement>('model-loader-sub');
 
 // Calibration controls
 const calibCameraStatus = el<HTMLElement>('calib-camera-status');
@@ -350,6 +359,7 @@ function showOnlyPhase(phase: GamePhase): void {
   if (phase === 'standby') {
     refreshStandbyBanner();
   }
+  updateModelLoadingUI();
 }
 
 function stopResultsAutoReset(): void {
@@ -472,6 +482,44 @@ tracker.onStatusChange((status) => {
 
 tracker.onDevicesChange((devices) => {
   populateCameraSelects(devices);
+});
+
+function updateModelLoadingUI(): void {
+  const p = tracker.getModelProgress();
+  const phase = engine.getPhase();
+  const pct = Math.max(0, Math.min(100, p.pct));
+
+  // 1. Standby preload progress bar
+  const isReady = p.state === 'ready';
+  standbyModelProgress.classList.toggle('is-ready', isReady);
+  standbyProgressFill.style.width = `${Math.max(isReady ? 100 : 4, pct)}%`;
+  standbyProgressPct.textContent = isReady ? (p.fromCache ? '已缓存 · 100%' : '100%') : `${pct}%`;
+  standbyProgressLabel.textContent = isReady
+    ? `✨ ${p.engineName} 2D 手部引擎已就绪 · 点击即玩!`
+    : `⚡ ${p.label}`;
+
+  // 2. Floating progress card over live camera (shown only while initializing in camera mode)
+  const showFloating =
+    !tracker.isMouseFallback() &&
+    (phase === 'calibration' || phase === 'countdown' || phase === 'playing') &&
+    (p.state === 'downloading' || p.state === 'compiling');
+
+  modelLoadingCard.classList.toggle('hidden', !showFloating);
+  if (showFloating) {
+    modelLoaderTitle.textContent =
+      p.state === 'compiling'
+        ? `⚙️ 正在初始化 ${p.engineName} 引擎`
+        : `🤖 正在加载 ${p.engineName} 手部识别`;
+    modelLoaderPct.textContent = `${pct}%`;
+    modelLoaderFill.style.width = `${Math.max(4, pct)}%`;
+    modelLoaderSub.textContent = p.fromCache
+      ? '已命中本地缓存，正在快速编译引擎…'
+      : `${p.label} · 首次加载后自动缓存秒开 ✨`;
+  }
+}
+
+tracker.onModelProgress(() => {
+  updateModelLoadingUI();
 });
 
 // Pointer/Touch listeners for Touch/Mouse Fallback Mode

@@ -239,6 +239,16 @@ export type GamePhase = 'standby' | 'calibration' | 'countdown' | 'playing' | 'r
 export type CameraFacingMode = 'user' | 'environment';
 export type HandModelMode = 'rtmpose' | 'mediapipe';
 
+export interface ModelLoadProgress {
+  state: 'idle' | 'downloading' | 'compiling' | 'ready' | 'error';
+  pct: number; // 0..100
+  loadedBytes: number;
+  totalBytes: number;
+  label: string;
+  engineName: string;
+  fromCache?: boolean;
+}
+
 export interface CameraDeviceInfo {
   deviceId: string;
   label: string;

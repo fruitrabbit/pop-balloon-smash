@@ -92,9 +92,31 @@
             </div>
           </div>
 
+          <div id="standby-model-progress" class="model-progress-strip">
+            <div class="model-progress-meta">
+              <span id="standby-progress-label">⚡ 正在预加载 2D 手部识别引擎…</span>
+              <strong id="standby-progress-pct">0%</strong>
+            </div>
+            <div class="model-progress-track">
+              <div id="standby-progress-fill" class="model-progress-fill"></div>
+            </div>
+          </div>
+
           <div id="standby-best" class="standby-best"></div>
         </div>
       </section>
+
+      <!-- Floating AI Model Initialization Progress Card (visible over live camera while loading) -->
+      <div id="model-loading-card" class="cute-card model-loading-card hidden" role="status" aria-live="polite">
+        <div class="model-loader-head">
+          <span class="model-loader-title" id="model-loader-title">🤖 正在初始化 2D 手部识别引擎</span>
+          <strong class="model-loader-pct" id="model-loader-pct">0%</strong>
+        </div>
+        <div class="model-progress-track model-progress-track-lg">
+          <div id="model-loader-fill" class="model-progress-fill"></div>
+        </div>
+        <div class="model-loader-sub" id="model-loader-sub">首次下载后自动写入本地缓存，下次秒开 ✨</div>
+      </div>
 
       <!-- ============== PHASE 2: CALIBRATION & 15s RULES ============== -->
       <section id="overlay-calibration" class="overlay hidden pointer-pass">

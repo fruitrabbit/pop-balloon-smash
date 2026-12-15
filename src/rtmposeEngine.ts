@@ -1,4 +1,6 @@
 import * as ort from 'onnxruntime-web/wasm';
+import ortWasmLocalUrl from '../node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.wasm?url';
+import { fetchCachedAssetWithRace, formatMB } from './fastAssetLoader';
 import type { Landmark2D } from './types';
 
 export interface RtmHandDetection {
@@ -14,7 +16,6 @@ interface BBox {
   score: number;
 }
 
-const CACHE_NAME = 'pop-balloon-rtm-models-v1';
 const DET_SIZE = 320;
 const POSE_SIZE = 256;
 const SIMCC_BINS = 512;
@@ -63,125 +64,31 @@ function nmsBoxes(boxes: BBox[], iouThr = 0.42, maxKeep = 2): BBox[] {
 }
 
 /**
- * Fetches an ONNX model binary with persistent Cache API storage (instant <0.8s repeat opens!)
- * and real-time byte-level download progress across CDN + local fallbacks.
- */
-async function fetchBinaryWithCache(
-  urls: string[],
-  cacheKey: string,
-  expectedBytes: number,
-  onBytes: (loaded: number, total: number) => void
-): Promise<Uint8Array> {
-  let cache: Cache | null = null;
-  try {
-    if (typeof caches !== 'undefined') {
-      cache = await caches.open(CACHE_NAME);
-      const cached = await cache.match(cacheKey);
-      if (cached && cached.ok) {
-        const buf = new Uint8Array(await cached.arrayBuffer());
-        if (buf.byteLength > 100_000) {
-          onBytes(buf.byteLength, buf.byteLength);
-          return buf;
-        }
-      }
-    }
-  } catch {
-    cache = null;
-  }
-
-  let lastErr: unknown = null;
-  for (let uIdx = 0; uIdx < urls.length; uIdx++) {
-    const url = urls[uIdx];
-    const isSameOrigin = url.startsWith(window.location.origin);
-    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    // Strict connect/idle timeout so stalled CDNs fail over rapidly instead of hanging forever on mobile!
-    let timeoutId = window.setTimeout(() => controller?.abort(), isSameOrigin ? 20000 : 8000);
-    const bumpWatchdog = () => {
-      window.clearTimeout(timeoutId);
-      timeoutId = window.setTimeout(() => controller?.abort(), 12000);
-    };
-
-    try {
-      const resp = await fetch(url, {
-        mode: isSameOrigin ? 'same-origin' : 'cors',
-        signal: controller?.signal,
-      });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status} for ${url}`);
-      bumpWatchdog();
-      const contentLen = Number(resp.headers.get('content-length') || 0);
-      const total = contentLen > 0 ? contentLen : expectedBytes;
-
-      let bytes: Uint8Array;
-      if (resp.body && typeof resp.body.getReader === 'function') {
-        const reader = resp.body.getReader();
-        const chunks: Uint8Array[] = [];
-        let loaded = 0;
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          bumpWatchdog();
-          if (value) {
-            chunks.push(value);
-            loaded += value.byteLength;
-            onBytes(loaded, Math.max(total, loaded));
-          }
-        }
-        bytes = new Uint8Array(loaded);
-        let offset = 0;
-        for (const chunk of chunks) {
-          bytes.set(chunk, offset);
-          offset += chunk.byteLength;
-        }
-      } else {
-        bytes = new Uint8Array(await resp.arrayBuffer());
-        onBytes(bytes.byteLength, bytes.byteLength);
-      }
-      window.clearTimeout(timeoutId);
-
-      if (bytes.byteLength < 100_000) {
-        throw new Error(`Truncated model (${bytes.byteLength}B) from ${url}`);
-      }
-
-      // Persist in Cache API so subsequent loads are instant!
-      if (cache) {
-        try {
-          const copy = new Uint8Array(bytes.byteLength);
-          copy.set(bytes);
-          await cache.put(
-            cacheKey,
-            new Response(copy.buffer, {
-              headers: { 'Content-Type': 'application/octet-stream' },
-            })
-          );
-        } catch {
-          // Ignore quota errors
-        }
-      }
-
-      return bytes;
-    } catch (err) {
-      window.clearTimeout(timeoutId);
-      lastErr = err;
-    }
-  }
-
-  throw lastErr ?? new Error(`Failed to fetch ${cacheKey}`);
-}
-
-/**
  * Glove-Resilient 2D Hand Pose Engine:
  *   Stage 1: RTMDet-nano-hand (Color + Luminance Grayscale dual-pass for black/blue/white/robot gloves)
  *   Stage 2: RTMPose-m-Hand5 INT8 (SimCC 21-keypoint detector trained on 5 diverse hand datasets)
- *   Fast Load: Background Cache API prefetch at page boot + live % progress!
+ *   Fast Load: Parallel 3-file Multi-CDN Race (WASM + Det + Pose) + full Cache API persistence!
  */
 export class RtmPoseHandEngine {
   private detSession: ort.InferenceSession | null = null;
   private poseSession: ort.InferenceSession | null = null;
   private initPromise: Promise<void> | null = null;
-  private prefetchPromise: Promise<{ detBytes: Uint8Array; poseBytes: Uint8Array }> | null = null;
+  private prefetchPromise: Promise<{
+    wasmBytes: Uint8Array;
+    detBytes: Uint8Array;
+    poseBytes: Uint8Array;
+    allCached: boolean;
+  }> | null = null;
 
-  private progressListeners: Array<(pct: number) => void> = [];
-  private lastProgressPct = 0;
+  private progressListeners: Array<(p: import('./types').ModelLoadProgress) => void> = [];
+  private lastProgress: import('./types').ModelLoadProgress = {
+    state: 'idle',
+    pct: 0,
+    loadedBytes: 0,
+    totalBytes: 32_730_000,
+    label: '准备加载 2D 手部识别模型…',
+    engineName: 'RTMPose-Hand5',
+  };
 
   private detCanvas: HTMLCanvasElement;
   private detCtx: CanvasRenderingContext2D;
@@ -210,24 +117,30 @@ export class RtmPoseHandEngine {
     return Boolean(this.detSession && this.poseSession);
   }
 
-  public getProgressPct(): number {
-    return this.lastProgressPct;
+  public getProgress(): import('./types').ModelLoadProgress {
+    return { ...this.lastProgress };
   }
 
-  public onProgress(cb: (pct: number) => void): () => void {
+  public onProgress(cb: (p: import('./types').ModelLoadProgress) => void): () => void {
     this.progressListeners.push(cb);
-    if (this.lastProgressPct > 0) cb(this.lastProgressPct);
+    cb({ ...this.lastProgress });
     return () => {
       this.progressListeners = this.progressListeners.filter((fn) => fn !== cb);
     };
   }
 
-  private emitProgress(pct: number): void {
-    const clamped = Math.max(0, Math.min(100, Math.round(pct)));
-    if (clamped !== this.lastProgressPct) {
-      this.lastProgressPct = clamped;
-      for (const cb of this.progressListeners) cb(clamped);
+  private emitProgress(next: import('./types').ModelLoadProgress): void {
+    const clampedPct = Math.max(0, Math.min(100, Math.round(next.pct)));
+    const prev = this.lastProgress;
+    if (
+      clampedPct === prev.pct &&
+      next.state === prev.state &&
+      next.label === prev.label
+    ) {
+      return;
     }
+    this.lastProgress = { ...next, pct: clampedPct };
+    for (const cb of this.progressListeners) cb({ ...this.lastProgress });
   }
 
   public resetTracking(): void {
@@ -236,73 +149,140 @@ export class RtmPoseHandEngine {
   }
 
   private getModelUrls(): {
-    wasmPrefixes: Array<string | undefined>;
+    wasmUrls: string[];
     detUrls: string[];
     poseUrls: string[];
   } {
     const baseUrl = new URL('./', window.location.href).href;
+    const localWasm = new URL(ortWasmLocalUrl, window.location.href).href;
     const localDet = `${baseUrl}models/rtmdet_hand.onnx`;
     const localPose = `${baseUrl}models/rtmpose_hand5_int8.onnx`;
 
-    const jsdDet = 'https://cdn.jsdelivr.net/gh/fruitrabbit/pop-balloon-smash@gh-pages/models/rtmdet_hand.onnx';
-    const jsdPose = 'https://cdn.jsdelivr.net/gh/fruitrabbit/pop-balloon-smash@gh-pages/models/rtmpose_hand5_int8.onnx';
+    const npmMirrorWasm =
+      'https://registry.npmmirror.com/onnxruntime-web/1.31.1/files/dist/ort-wasm-simd-threaded.wasm';
+    const fastlyWasm =
+      'https://fastly.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort-wasm-simd-threaded.wasm';
+    const gcoreWasm =
+      'https://gcore.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort-wasm-simd-threaded.wasm';
+    const jsdWasm =
+      'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort-wasm-simd-threaded.wasm';
 
-    const fastlyDet = 'https://fastly.jsdelivr.net/gh/fruitrabbit/pop-balloon-smash@gh-pages/models/rtmdet_hand.onnx';
-    const fastlyPose = 'https://fastly.jsdelivr.net/gh/fruitrabbit/pop-balloon-smash@gh-pages/models/rtmpose_hand5_int8.onnx';
+    const fastlyDet =
+      'https://fastly.jsdelivr.net/gh/fruitrabbit/pop-balloon-smash@gh-pages/models/rtmdet_hand.onnx';
+    const gcoreDet =
+      'https://gcore.jsdelivr.net/gh/fruitrabbit/pop-balloon-smash@gh-pages/models/rtmdet_hand.onnx';
+    const jsdDet =
+      'https://cdn.jsdelivr.net/gh/fruitrabbit/pop-balloon-smash@gh-pages/models/rtmdet_hand.onnx';
 
-    // Same-origin FIRST: reuses existing HTTP/2 TLS connection with zero CORS/ITP stalls on iPhone Safari,
-    // with fastly + jsdelivr CDN fallbacks if ever needed!
+    const fastlyPose =
+      'https://fastly.jsdelivr.net/gh/fruitrabbit/pop-balloon-smash@gh-pages/models/rtmpose_hand5_int8.onnx';
+    const gcorePose =
+      'https://gcore.jsdelivr.net/gh/fruitrabbit/pop-balloon-smash@gh-pages/models/rtmpose_hand5_int8.onnx';
+    const jsdPose =
+      'https://cdn.jsdelivr.net/gh/fruitrabbit/pop-balloon-smash@gh-pages/models/rtmpose_hand5_int8.onnx';
+
     const isGitHubPages = window.location.hostname.endsWith('.github.io');
-    return isGitHubPages
-      ? {
-          wasmPrefixes: [
-            undefined,
-            'https://fastly.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/',
-            'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/',
-          ],
-          detUrls: [localDet, fastlyDet, jsdDet],
-          poseUrls: [localPose, fastlyPose, jsdPose],
-        }
-      : {
-          wasmPrefixes: [undefined, 'https://fastly.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/'],
-          detUrls: [localDet, fastlyDet],
-          poseUrls: [localPose, fastlyPose],
-        };
+    if (isGitHubPages) {
+      // Race top 3 diverse mirrors in parallel (China npmmirror / Fastly / Gcore / GitHub Pages)!
+      return {
+        wasmUrls: [npmMirrorWasm, fastlyWasm, localWasm, gcoreWasm, jsdWasm],
+        detUrls: [fastlyDet, gcoreDet, localDet, jsdDet],
+        poseUrls: [fastlyPose, gcorePose, localPose, jsdPose],
+      };
+    }
+    return {
+      wasmUrls: [localWasm, npmMirrorWasm, fastlyWasm],
+      detUrls: [localDet, fastlyDet],
+      poseUrls: [localPose, fastlyPose],
+    };
   }
 
   /**
-   * Starts downloading ONNX model binaries into Cache API immediately (zero WASM RAM spike!).
-   * Safe to call at page boot on both Desktop & Mobile; init() reuses the exact in-flight download.
+   * Downloads WASM runtime + RTMDet + RTMPose ALL IN PARALLEL via Multi-CDN Racing into Cache API!
    */
-  public prefetchWeights(): Promise<{ detBytes: Uint8Array; poseBytes: Uint8Array }> {
+  public prefetchWeights(): Promise<{
+    wasmBytes: Uint8Array;
+    detBytes: Uint8Array;
+    poseBytes: Uint8Array;
+    allCached: boolean;
+  }> {
     if (this.prefetchPromise) return this.prefetchPromise;
 
-    const { detUrls, poseUrls } = this.getModelUrls();
+    const { wasmUrls, detUrls, poseUrls } = this.getModelUrls();
+    let wasmLoaded = 0;
+    let wasmTotal = 14_848_850;
     let detLoaded = 0;
     let detTotal = 4_010_667;
     let poseLoaded = 0;
     let poseTotal = 13_880_000;
+    let wasmCached = false;
+    let detCached = false;
+    let poseCached = false;
 
-    const updatePct = () => {
-      const total = detTotal + poseTotal;
-      const loaded = detLoaded + poseLoaded;
-      // Reserve 92..100% for WASM session compile
-      this.emitProgress(Math.min(92, (loaded / Math.max(1, total)) * 92));
+    const updateDownloadProgress = () => {
+      const total = wasmTotal + detTotal + poseTotal;
+      const loaded = wasmLoaded + detLoaded + poseLoaded;
+      const pct = Math.min(88, (loaded / Math.max(1, total)) * 88);
+      const fromCache = wasmCached && detCached && poseCached;
+      this.emitProgress({
+        state: 'downloading',
+        pct,
+        loadedBytes: loaded,
+        totalBytes: total,
+        label: fromCache
+          ? '已命中本地缓存，正在唤醒引擎…'
+          : `正在下载手套增强模型 (${formatMB(loaded)} / ${formatMB(total)})`,
+        engineName: 'RTMPose-Hand5',
+        fromCache,
+      });
     };
 
+    updateDownloadProgress();
+
     this.prefetchPromise = Promise.all([
-      fetchBinaryWithCache(detUrls, '/cache/rtmdet_hand_v1.onnx', detTotal, (l, t) => {
-        detLoaded = l;
-        detTotal = t;
-        updatePct();
+      fetchCachedAssetWithRace({
+        cacheKey: '/ai-cache/ort-wasm-simd-threaded-1.31.1.wasm',
+        urls: wasmUrls,
+        expectedBytes: wasmTotal,
+        minValidBytes: 1_000_000,
+        onProgress: (p) => {
+          wasmLoaded = p.loaded;
+          wasmTotal = p.total;
+          wasmCached = p.fromCache;
+          updateDownloadProgress();
+        },
       }),
-      fetchBinaryWithCache(poseUrls, '/cache/rtmpose_hand5_int8_v1.onnx', poseTotal, (l, t) => {
-        poseLoaded = l;
-        poseTotal = t;
-        updatePct();
+      fetchCachedAssetWithRace({
+        cacheKey: '/ai-cache/rtmdet_hand_v1.onnx',
+        urls: detUrls,
+        expectedBytes: detTotal,
+        minValidBytes: 100_000,
+        onProgress: (p) => {
+          detLoaded = p.loaded;
+          detTotal = p.total;
+          detCached = p.fromCache;
+          updateDownloadProgress();
+        },
+      }),
+      fetchCachedAssetWithRace({
+        cacheKey: '/ai-cache/rtmpose_hand5_int8_v1.onnx',
+        urls: poseUrls,
+        expectedBytes: poseTotal,
+        minValidBytes: 100_000,
+        onProgress: (p) => {
+          poseLoaded = p.loaded;
+          poseTotal = p.total;
+          poseCached = p.fromCache;
+          updateDownloadProgress();
+        },
       }),
     ])
-      .then(([detBytes, poseBytes]) => ({ detBytes, poseBytes }))
+      .then(([w, d, p]) => ({
+        wasmBytes: w.bytes,
+        detBytes: d.bytes,
+        poseBytes: p.bytes,
+        allCached: w.fromCache && d.fromCache && p.fromCache,
+      }))
       .catch((err) => {
         this.prefetchPromise = null;
         throw err;
@@ -323,39 +303,67 @@ export class RtmPoseHandEngine {
           ? Math.min(4, navigator.hardwareConcurrency || 2)
           : 1;
 
-      const { detBytes, poseBytes } = await this.prefetchWeights();
-      this.emitProgress(94);
+      const { wasmBytes, detBytes, poseBytes, allCached } = await this.prefetchWeights();
+      const totalBytes = wasmBytes.byteLength + detBytes.byteLength + poseBytes.byteLength;
 
-      const { wasmPrefixes } = this.getModelUrls();
-      let lastErr: unknown = null;
+      this.emitProgress({
+        state: 'compiling',
+        pct: 90,
+        loadedBytes: totalBytes,
+        totalBytes,
+        label: '正在编译 WASM 手部识别引擎 (1/2)…',
+        engineName: 'RTMPose-Hand5',
+        fromCache: allCached,
+      });
 
-      for (const prefix of wasmPrefixes) {
-        try {
-          ort.env.wasm.wasmPaths = prefix;
-          const opts: ort.InferenceSession.SessionOptions = {
-            executionProviders: ['wasm'],
-            graphOptimizationLevel: 'all',
-          };
-          const detSess = await ort.InferenceSession.create(detBytes, opts);
-          this.emitProgress(97);
-          const poseSess = await ort.InferenceSession.create(poseBytes, opts);
-          this.detSession = detSess;
-          this.poseSession = poseSess;
-          this.emitProgress(100);
-          return;
-        } catch (err) {
-          lastErr = err;
-        }
-      }
-      throw lastErr ?? new Error('Unable to initialize RTMPose-Hand5 ONNX engine');
+      // Inject pre-fetched & cached WASM binary directly (ZERO extra network request!)
+      ort.env.wasm.wasmBinary = wasmBytes.slice().buffer;
+      ort.env.wasm.wasmPaths = undefined;
+
+      const opts: ort.InferenceSession.SessionOptions = {
+        executionProviders: ['wasm'],
+        graphOptimizationLevel: 'all',
+      };
+
+      const detSess = await ort.InferenceSession.create(detBytes, opts);
+      this.emitProgress({
+        state: 'compiling',
+        pct: 95,
+        loadedBytes: totalBytes,
+        totalBytes,
+        label: '正在编译 21 关键点姿态模型 (2/2)…',
+        engineName: 'RTMPose-Hand5',
+        fromCache: allCached,
+      });
+
+      const poseSess = await ort.InferenceSession.create(poseBytes, opts);
+      this.detSession = detSess;
+      this.poseSession = poseSess;
+
+      this.emitProgress({
+        state: 'ready',
+        pct: 100,
+        loadedBytes: totalBytes,
+        totalBytes,
+        label: allCached ? '2D 手部识别引擎已缓存秒开！' : '2D 手部识别引擎已就绪！',
+        engineName: 'RTMPose-Hand5',
+        fromCache: allCached,
+      });
     })().catch((err) => {
       this.initPromise = null;
+      this.emitProgress({
+        state: 'error',
+        pct: this.lastProgress.pct,
+        loadedBytes: this.lastProgress.loadedBytes,
+        totalBytes: this.lastProgress.totalBytes,
+        label: '正在切换轻量引擎…',
+        engineName: 'RTMPose-Hand5',
+      });
       throw err;
     });
 
     return this.initPromise;
   }
-
   public async detect(
     source: HTMLVideoElement | HTMLImageElement | HTMLCanvasElement,
     srcW: number,
