@@ -1,10 +1,12 @@
 import { FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision';
 import { OneEuroFilter, OneEuroFilter2D } from './filters';
+import { RtmPoseHandEngine, type RtmHandDetection } from './rtmposeEngine';
 import type {
   CameraDeviceInfo,
   CameraFacingMode,
   CameraSelection,
   CameraStatus,
+  HandModelMode,
   Landmark2D,
   PinchState,
   TrackedHand,
@@ -37,6 +39,23 @@ export function getVideoCoverRect(
   const drawX = (canvasW - drawW) * 0.5;
   const drawY = (canvasH - drawH) * 0.5;
   return { drawX, drawY, drawW, drawH };
+}
+
+function isMobileBrowser(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  if (/Android|iPhone|iPad|iPod|Mobile|MicroMessenger|WeChat/i.test(ua)) return true;
+  if (typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)').matches) return true;
+  return false;
+}
+
+function isInAppWebView(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  return /MicroMessenger|WeChat|QQ\/|Weibo|DingTalk|Lark|Feishu|ByteDance/i.test(navigator.userAgent || '');
+}
+
+function isDepthOrIrCameraLabel(label: string): boolean {
+  return /(realsense|depth|\bir\b|infrared|kinect|orbbec|tof)/i.test(label);
 }
 
 function classifyCameraLabel(label: string): CameraDeviceInfo['kindHint'] {
@@ -91,12 +110,20 @@ function createHandSlot(id: string): HandSlot {
 }
 
 const PINCH_DEBOUNCE_MS = 95;
-const HAND_PERSIST_MS = 140;
+const HAND_PERSIST_MS = 280; // Smooth glove continuity across brief motion blur frames
 
 export class HandTracker {
+  private rtmEngine = new RtmPoseHandEngine();
   private landmarker: HandLandmarker | null = null;
   private landmarkerPromise: Promise<'GPU' | 'CPU'> | null = null;
   private activeDelegate: 'GPU' | 'CPU' = 'GPU';
+  private requestedModel: HandModelMode = 'rtmpose';
+  private activeEngine: HandModelMode = 'rtmpose';
+
+  // Async non-blocking RTMPose state
+  private rtmBusy = false;
+  private pendingRtmResult: { dets: RtmHandDetection[]; nowMs: number } | null = null;
+
   private video: HTMLVideoElement;
   private stream: MediaStream | null = null;
   private initPromise: Promise<boolean> | null = null;
@@ -122,8 +149,10 @@ export class HandTracker {
   private pointerJustPressed = false;
   private pointerPulse = 0;
 
-  constructor(videoElement: HTMLVideoElement) {
+  constructor(videoElement: HTMLVideoElement, initialModel: HandModelMode = 'rtmpose') {
     this.video = videoElement;
+    this.requestedModel = initialModel;
+    this.activeEngine = initialModel;
 
     // Hot-plug detection for external USB cameras / capture devices
     if (navigator.mediaDevices && typeof navigator.mediaDevices.addEventListener === 'function') {
@@ -132,6 +161,10 @@ export class HandTracker {
       });
     }
     void this.refreshCameras();
+  }
+
+  public isMobile(): boolean {
+    return isMobileBrowser();
   }
 
   public getVideo(): HTMLVideoElement {
@@ -148,6 +181,10 @@ export class HandTracker {
 
   public getCurrentSelection(): CameraSelection {
     return { ...this.currentSelection };
+  }
+
+  public getActiveModel(): HandModelMode {
+    return this.activeEngine;
   }
 
   public isMouseFallback(): boolean {
@@ -172,45 +209,61 @@ export class HandTracker {
 
   private setStatus(next: CameraStatus): void {
     this.status = next;
-    for (const cb of this.statusListeners) cb(next);
+    for (const cb of this.statusListeners) {
+      cb(next);
+    }
   }
 
+  private emitDevices(): void {
+    const snap = [...this.devices];
+    for (const cb of this.deviceListeners) {
+      cb(snap);
+    }
+  }
+
+  /**
+   * Enumerates all available videoinput devices (built-in laptop webcam, mobile front/rear lenses,
+   * and external USB webcams / capture cards / RealSense).
+   */
   public async refreshCameras(): Promise<CameraDeviceInfo[]> {
-    if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) {
-      this.devices = [];
-      return [];
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.enumerateDevices !== 'function') {
+      return this.devices;
     }
     try {
       const all = await navigator.mediaDevices.enumerateDevices();
       const videoInputs = all.filter((d) => d.kind === 'videoinput');
-
-      // Disambiguate identical labels (e.g., Intel RealSense exposing Depth + RGB under same name)
-      const labelCounts = new Map<string, number>();
-      for (const d of videoInputs) {
-        const key = (d.label || '').trim();
-        if (key) labelCounts.set(key, (labelCounts.get(key) || 0) + 1);
-      }
-      const seenCounts = new Map<string, number>();
-
-      this.devices = videoInputs.map((d, idx) => {
-        const raw = (d.label || '').trim();
-        const hint = classifyCameraLabel(raw);
-        let formatted = formatDeviceLabel(raw, idx, hint);
-        if (raw && (labelCounts.get(raw) || 0) > 1) {
-          const seq = (seenCounts.get(raw) || 0) + 1;
-          seenCounts.set(raw, seq);
-          formatted = `${formatted} (#${seq})`;
-        }
+      const baseLabels = videoInputs.map((d, idx) => {
+        const hint = classifyCameraLabel(d.label || '');
         return {
           deviceId: d.deviceId,
-          label: formatted,
+          baseLabel: formatDeviceLabel(d.label || '', idx, hint),
           kindHint: hint,
         };
       });
-      for (const cb of this.deviceListeners) cb([...this.devices]);
+
+      const counts = new Map<string, number>();
+      for (const item of baseLabels) {
+        counts.set(item.baseLabel, (counts.get(item.baseLabel) ?? 0) + 1);
+      }
+      const seen = new Map<string, number>();
+      this.devices = baseLabels.map((item) => {
+        const total = counts.get(item.baseLabel) ?? 1;
+        let label = item.baseLabel;
+        if (total > 1) {
+          const n = (seen.get(item.baseLabel) ?? 0) + 1;
+          seen.set(item.baseLabel, n);
+          label = `${item.baseLabel} (#${n})`;
+        }
+        return {
+          deviceId: item.deviceId,
+          label,
+          kindHint: item.kindHint,
+        };
+      });
+      this.emitDevices();
       return [...this.devices];
     } catch {
-      return [...this.devices];
+      return this.devices;
     }
   }
 
@@ -230,7 +283,7 @@ export class HandTracker {
     this.pointerX = x;
     this.pointerY = y;
     this.pointerActive = active;
-    if (down !== undefined) {
+    if (typeof down === 'boolean') {
       if (down && !this.pointerDown) {
         this.pointerJustPressed = true;
         this.pointerPulse = 1;
@@ -239,30 +292,33 @@ export class HandTracker {
     }
   }
 
-  public stopStream(): void {
-    if (this.stream) {
-      for (const track of this.stream.getTracks()) {
-        try {
-          track.stop();
-        } catch {
-          // ignore
-        }
-      }
-      this.stream = null;
-    }
-    this.video.srcObject = null;
-    this.lastVideoTime = -1;
-  }
-
   /**
-   * Silently preloads MediaPipe WASM + HandLandmarker model while on Standby
-   * so clicking "Start" connects almost instantaneously!
+   * Silently preloads the selected AI hand model on Desktop Standby.
+   * Skipped on mobile so mobile camera permission opens with zero CPU/RAM contention.
    */
   public preloadModel(): void {
-    void this.ensureLandmarker().catch(() => {});
+    if (isMobileBrowser()) return;
+    if (this.requestedModel === 'rtmpose') {
+      void this.rtmEngine.init().catch(() => {
+        void this.ensureMediaPipeLandmarker().catch(() => {});
+      });
+    } else {
+      void this.ensureMediaPipeLandmarker().catch(() => {});
+    }
   }
 
-  private getModelSources(): Array<{ wasmPath: string; modelPath: string }> {
+  public async setModelMode(mode: HandModelMode): Promise<void> {
+    this.requestedModel = mode;
+    this.pendingRtmResult = null;
+    this.rtmEngine.resetTracking();
+    this.resetAllFilters();
+
+    if (this.stream && this.stream.active && !this.mouseFallback) {
+      await this.ensureSelectedModelReady();
+    }
+  }
+
+  private getMediaPipeSources(): Array<{ wasmPath: string; modelPath: string }> {
     const baseUrl = new URL('./', window.location.href).href;
     const localSrc = {
       wasmPath: `${baseUrl}mediapipe/wasm`,
@@ -277,43 +333,40 @@ export class HandTracker {
       modelPath: 'https://fastly.jsdelivr.net/gh/fruitrabbit/pop-balloon-smash@gh-pages/mediapipe/hand_landmarker.task',
     };
 
-    const host = window.location.hostname;
-    const isGitHubPages = host.endsWith('.github.io');
-    // GitHub Pages direct origin is slow for large WASM/model files in some regions (e.g., China),
-    // so use jsDelivr CDN first on github.io and fall back cleanly to same-origin local assets.
+    const isGitHubPages = window.location.hostname.endsWith('.github.io');
     return isGitHubPages ? [jsdelivrCdn, fastlyCdn, localSrc] : [localSrc, jsdelivrCdn];
   }
 
-  private async ensureLandmarker(): Promise<'GPU' | 'CPU'> {
+  private async ensureMediaPipeLandmarker(): Promise<'GPU' | 'CPU'> {
     if (this.landmarker) return this.activeDelegate;
     if (this.landmarkerPromise) return this.landmarkerPromise;
 
     this.landmarkerPromise = (async () => {
-      const sources = this.getModelSources();
+      const sources = this.getMediaPipeSources();
       let lastErr: unknown = null;
 
       for (const src of sources) {
         try {
           const vision = await FilesetResolver.forVisionTasks(src.wasmPath);
+          // Glove-friendly lowered confidence thresholds (0.26 vs old 0.55)
+          const opts = {
+            runningMode: 'VIDEO' as const,
+            numHands: 2,
+            minHandDetectionConfidence: 0.26,
+            minHandPresenceConfidence: 0.26,
+            minTrackingConfidence: 0.24,
+          };
           try {
             this.landmarker = await HandLandmarker.createFromOptions(vision, {
               baseOptions: { modelAssetPath: src.modelPath, delegate: 'GPU' },
-              runningMode: 'VIDEO',
-              numHands: 2,
-              minHandDetectionConfidence: 0.55,
-              minHandPresenceConfidence: 0.55,
-              minTrackingConfidence: 0.55,
+              ...opts,
             });
             this.activeDelegate = 'GPU';
             return 'GPU' as const;
           } catch {
             this.landmarker = await HandLandmarker.createFromOptions(vision, {
               baseOptions: { modelAssetPath: src.modelPath, delegate: 'CPU' },
-              runningMode: 'VIDEO',
-              numHands: 2,
-              minHandDetectionConfidence: 0.55,
-              minHandPresenceConfidence: 0.55,
-              minTrackingConfidence: 0.55,
+              ...opts,
             });
             this.activeDelegate = 'CPU';
             return 'CPU' as const;
@@ -331,19 +384,49 @@ export class HandTracker {
     return this.landmarkerPromise;
   }
 
+  private async ensureSelectedModelReady(): Promise<{ engineLabel: string; delegate: 'GPU' | 'CPU' }> {
+    if (this.requestedModel === 'rtmpose') {
+      if (!this.rtmEngine.isReady()) {
+        this.setStatus({
+          state: 'loading',
+          message: '正在加载 RTMPose-Hand5 手套增强识别模型（首次约 5–15 秒，之后自动缓存）…',
+        });
+      }
+      try {
+        await this.rtmEngine.init();
+        this.activeEngine = 'rtmpose';
+        return { engineLabel: 'RTMPose-Hand5', delegate: 'CPU' };
+      } catch {
+        // Automatic seamless fallback to glove-tuned MediaPipe if ONNX WASM fails
+        this.setStatus({
+          state: 'loading',
+          message: '正在切换至 MediaPipe 轻量手部识别模型…',
+        });
+        const delegate = await this.ensureMediaPipeLandmarker();
+        this.activeEngine = 'mediapipe';
+        return { engineLabel: `MediaPipe ${delegate}`, delegate };
+      }
+    } else {
+      if (!this.landmarker) {
+        this.setStatus({
+          state: 'loading',
+          message: '正在加载 MediaPipe 2D 手部识别模型…',
+        });
+      }
+      const delegate = await this.ensureMediaPipeLandmarker();
+      this.activeEngine = 'mediapipe';
+      return { engineLabel: `MediaPipe ${delegate}`, delegate };
+    }
+  }
+
   /**
-   * Starts webcam (using optional preferred CameraSelection) + MediaPipe HandLandmarker.
+   * Starts webcam (using optional preferred CameraSelection) + selected AI Hand Model.
    */
-  public async start(selection?: CameraSelection): Promise<boolean> {
-    if (selection) {
-      this.currentSelection = { ...selection };
+  public async start(preferredSelection?: CameraSelection): Promise<boolean> {
+    if (preferredSelection) {
+      this.currentSelection = { ...preferredSelection };
     }
-    if (this.status.state === 'ready' && this.landmarker && this.stream && this.stream.active) {
-      return true;
-    }
-    if (this.initPromise) {
-      return this.initPromise;
-    }
+    if (this.initPromise) return this.initPromise;
     this.initPromise = this.doStart(this.currentSelection).finally(() => {
       this.initPromise = null;
     });
@@ -351,25 +434,51 @@ export class HandTracker {
   }
 
   /**
-   * Hot-switches camera (built-in / phone front / phone rear / external USB webcam)
-   * without reloading the MediaPipe model.
+   * Stops only the active media stream tracks (keeps AI models loaded in memory!).
    */
-  public async switchCamera(selection: CameraSelection): Promise<boolean> {
-    this.currentSelection = { ...selection };
-    this.mouseFallback = false;
-    this.stopStream();
-    this.resetAllFilters();
-    return this.doStart(this.currentSelection);
+  public stopStream(): void {
+    if (this.stream) {
+      this.stream.getTracks().forEach((t) => t.stop());
+      this.stream = null;
+    }
+    this.video.srcObject = null;
+    this.lastVideoTime = -1;
+    this.pendingRtmResult = null;
+    this.rtmEngine.resetTracking();
   }
 
   /**
-   * Cycles cleanly to the next available camera device (or toggles front/rear on phones).
+   * Hot-switches to a different camera (front/rear/external USB) without reloading models.
+   */
+  public async switchCamera(nextSelection: CameraSelection): Promise<boolean> {
+    this.currentSelection = { ...nextSelection };
+    this.mouseFallback = false;
+    this.stopStream();
+    this.resetAllFilters();
+    return this.start(nextSelection);
+  }
+
+  /**
+   * One-tap quick camera cycle: cycles through enumerated devices if >=2 exist,
+   * otherwise flips front <-> rear facingMode (ideal for phones & tablets).
    */
   public async cycleCamera(): Promise<{ ok: boolean; selection: CameraSelection }> {
-    const list = await this.refreshCameras();
-    const validWithIds = list.filter((d) => d.deviceId);
+    // On mobile phones, flipping facingMode (user <-> environment) is far more reliable
+    // than cycling raw multi-lens deviceIds (wide / ultrawide / telephoto / macro)!
+    if (isMobileBrowser()) {
+      const nextFacing: CameraFacingMode =
+        this.currentSelection.facingMode === 'user' ? 'environment' : 'user';
+      const nextSel: CameraSelection = {
+        mode: 'facing',
+        facingMode: nextFacing,
+        deviceId: '',
+      };
+      const ok = await this.switchCamera(nextSel);
+      return { ok, selection: nextSel };
+    }
 
-    // If multiple distinct devices are enumerated (PC + external USB camera, or Android multi-cam), cycle by deviceId
+    await this.refreshCameras();
+    const validWithIds = this.devices.filter((d) => Boolean(d.deviceId));
     if (validWithIds.length >= 2) {
       const currentId = this.status.activeDeviceId || this.currentSelection.deviceId;
       const curIdx = validWithIds.findIndex((d) => d.deviceId === currentId);
@@ -383,7 +492,6 @@ export class HandTracker {
       return { ok, selection: nextSel };
     }
 
-    // Fallback (e.g., iOS Safari before labels or 2-lens toggle): toggle facingMode user <-> environment
     const nextFacing: CameraFacingMode =
       this.currentSelection.facingMode === 'user' ? 'environment' : 'user';
     const nextSel: CameraSelection = {
@@ -396,14 +504,44 @@ export class HandTracker {
   }
 
   private buildConstraintCandidates(sel: CameraSelection): MediaStreamConstraints[] {
+    const mobile = isMobileBrowser();
+    const candidates: MediaStreamConstraints[] = [];
+
+    if (mobile) {
+      // Mobile-first constraints: NEVER pass inverted portrait 720x1280 or strict frameRate.min
+      // which cause OverconstrainedError / black frames / double prompts on iOS Safari & Android Chrome!
+      if (sel.mode === 'device' && sel.deviceId) {
+        candidates.push({
+          video: {
+            deviceId: { ideal: sel.deviceId },
+            width: { ideal: 640 },
+            height: { ideal: 480 },
+          },
+          audio: false,
+        });
+      }
+      candidates.push({
+        video: {
+          facingMode: { ideal: sel.facingMode },
+          width: { ideal: 640 },
+          height: { ideal: 480 },
+        },
+        audio: false,
+      });
+      candidates.push({
+        video: { facingMode: sel.facingMode },
+        audio: false,
+      });
+      candidates.push({ video: true, audio: false });
+      return candidates;
+    }
+
+    // Desktop / External USB constraints
     const isPortraitViewport = window.innerHeight > window.innerWidth;
     const idealW = isPortraitViewport ? 720 : 1280;
     const idealH = isPortraitViewport ? 1280 : 720;
 
-    const candidates: MediaStreamConstraints[] = [];
-
     if (sel.mode === 'device' && sel.deviceId) {
-      // Prioritize smooth >=24fps (e.g. 640x480@30fps on USB2.0 RealSense, 1280x720@30fps on USB3.0/built-in)
       candidates.push({
         video: {
           deviceId: { exact: sel.deviceId },
@@ -424,6 +562,11 @@ export class HandTracker {
       });
       candidates.push({
         video: { deviceId: { exact: sel.deviceId } },
+        audio: false,
+      });
+      // Fallback if saved USB device was unplugged
+      candidates.push({
+        video: { facingMode: { ideal: sel.facingMode } },
         audio: false,
       });
     } else {
@@ -451,7 +594,6 @@ export class HandTracker {
       });
     }
 
-    // Final universal fallback: any available camera on the machine
     candidates.push({ video: true, audio: false });
     return candidates;
   }
@@ -464,20 +606,51 @@ export class HandTracker {
         return await navigator.mediaDevices.getUserMedia(constraints);
       } catch (err) {
         lastErr = err;
+        const errName = (err as { name?: string } | null)?.name || '';
+        // Stop retrying immediately on explicit permission denial or insecure context
+        if (
+          errName === 'NotAllowedError' ||
+          errName === 'PermissionDeniedError' ||
+          errName === 'SecurityError'
+        ) {
+          throw err;
+        }
       }
     }
     throw lastErr ?? new Error('未检测到可用摄像头');
   }
 
+  private formatCameraError(err: unknown): string {
+    const name = (err as { name?: string } | null)?.name || '';
+    const msg = err instanceof Error ? err.message : String(err);
+
+    if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+      if (isInAppWebView()) {
+        return '摄像头权限被拦截。如在微信/App 内打开，请点右上角「用 Safari / Chrome 浏览器打开」，或使用触屏模式。';
+      }
+      return '未授予摄像头权限，请在浏览器地址栏/系统设置中允许摄像头，或点击「触屏/鼠标模式」试玩。';
+    }
+    if (name === 'NotReadableError' || name === 'TrackStartError') {
+      return '摄像头正被其他应用占用，请关闭占用摄像头的程序后重试，或切换摄像头。';
+    }
+    if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+      return '未检测到可用摄像头，可直接使用「触屏/鼠标模式」试玩。';
+    }
+    if (isInAppWebView()) {
+      return `当前内置浏览器无法开启摄像头（${msg}），请点右上角用系统 Safari / Chrome 打开！`;
+    }
+    return `无法打开摄像头：${msg}。可切换摄像头或使用“触屏/鼠标模式”。`;
+  }
+
   private async doStart(sel: CameraSelection): Promise<boolean> {
     this.mouseFallback = false;
-    this.setStatus({ state: 'loading', message: '正在连接摄像头并准备 2D 手部检测…' });
+    this.setStatus({ state: 'loading', message: '正在连接摄像头…' });
 
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      this.setStatus({
-        state: 'error',
-        message: '当前浏览器不支持摄像头访问（请使用 HTTPS 链接 + Chrome / Safari / Edge）',
-      });
+      const hint = isInAppWebView()
+        ? '当前 App 内置浏览器不支持网页摄像头，请点右上角用系统 Safari / Chrome 打开！'
+        : '当前浏览器不支持摄像头访问（请使用 HTTPS 链接 + Chrome / Safari / Edge）';
+      this.setStatus({ state: 'error', message: hint });
       return false;
     }
 
@@ -485,26 +658,31 @@ export class HandTracker {
     if (!this.stream || !this.stream.active) {
       try {
         this.stream = await this.openCameraStream(sel);
+        await this.attachStreamToVideo(this.stream);
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
+        this.stopStream();
         this.setStatus({
           state: 'error',
-          message: `无法打开摄像头：${msg}。可切换摄像头或使用“触屏/鼠标模式”。`,
+          message: this.formatCameraError(err),
         });
         return false;
       }
 
-      await this.attachStreamToVideo(this.stream);
-
-      // Re-enumerate devices now that permission is granted so real USB / Front / Rear labels appear!
+      // Re-enumerate devices now that permission is granted so real USB / Front / Rear labels appear
       const allDevs = await this.refreshCameras();
 
-      // Smart RGB auto-selection for multi-stream external cameras (e.g., Intel RealSense D405/D435
-      // where /dev/video0 is a 16-bit greyscale Depth stream and /dev/video4 is Color RGB!).
-      if (sel.mode === 'facing' && allDevs.length >= 2) {
+      // Smart RGB auto-selection ONLY for multi-stream external depth/IR cameras (e.g., Intel RealSense)
+      // NEVER run on smartphones where front/rear lenses start with dark auto-exposure warmup frames!
+      const curTrack = this.stream.getVideoTracks()[0];
+      const curLabel = curTrack?.label || '';
+      if (
+        !isMobileBrowser() &&
+        sel.mode === 'facing' &&
+        allDevs.length >= 2 &&
+        isDepthOrIrCameraLabel(curLabel)
+      ) {
         const isGray = await this.isCurrentVideoGrayscale();
         if (isGray) {
-          const curTrack = this.stream.getVideoTracks()[0];
           const curDevId = curTrack?.getSettings?.()?.deviceId || '';
           const otherDevs = allDevs.filter((d) => d.deviceId && d.deviceId !== curDevId);
           for (const candidate of otherDevs) {
@@ -531,10 +709,11 @@ export class HandTracker {
       }
     }
 
-    const track = this.stream.getVideoTracks()[0];
+    const track = this.stream?.getVideoTracks()[0];
     const trackSettings = track?.getSettings?.() ?? {};
     const activeDeviceId = trackSettings.deviceId || sel.deviceId || '';
-    const activeLabel = track?.label || this.devices.find((d) => d.deviceId === activeDeviceId)?.label || '摄像头';
+    const activeLabel =
+      track?.label || this.devices.find((d) => d.deviceId === activeDeviceId)?.label || '摄像头';
     const hint = classifyCameraLabel(activeLabel);
     const isRearCamera =
       trackSettings.facingMode === 'environment' ||
@@ -544,17 +723,16 @@ export class HandTracker {
     const resolution =
       trackSettings.width && trackSettings.height
         ? `${trackSettings.width}×${trackSettings.height}${fpsLabel}`
-        : undefined;
+        : this.video.videoWidth > 0
+          ? `${this.video.videoWidth}×${this.video.videoHeight}`
+          : undefined;
 
-    // 2. Ensure MediaPipe HandLandmarker is loaded (reuses Standby background preload if already running!)
-    if (!this.landmarker) {
-      this.setStatus({ state: 'loading', message: '正在加载 2D 手部骨架识别模型（首次约 5–15 秒，之后自动缓存）…' });
-    }
+    // 2. Ensure AI Hand Model is loaded
     try {
-      const delegate = await this.ensureLandmarker();
+      const { engineLabel, delegate } = await this.ensureSelectedModelReady();
       this.setStatus({
         state: 'ready',
-        message: `${activeLabel} 已就绪 (${delegate}${resolution ? ` · ${resolution}` : ''})`,
+        message: `${activeLabel} 已就绪 (${engineLabel}${resolution ? ` · ${resolution}` : ''})`,
         delegate,
         activeDeviceId,
         activeLabel,
@@ -574,25 +752,47 @@ export class HandTracker {
   }
 
   private async attachStreamToVideo(stream: MediaStream): Promise<void> {
-    this.video.srcObject = stream;
     this.video.setAttribute('playsinline', 'true');
     this.video.setAttribute('webkit-playsinline', 'true');
+    this.video.setAttribute('muted', 'true');
+    this.video.setAttribute('autoplay', 'true');
     this.video.playsInline = true;
     this.video.muted = true;
-    await this.video.play();
+    this.video.defaultMuted = true;
+    this.video.autoplay = true;
+    this.video.srcObject = stream;
 
-    for (let i = 0; i < 20; i++) {
+    // Wait for loadedmetadata (critical on iOS Safari before calling play())
+    if (this.video.readyState < 1) {
+      await new Promise<void>((resolve) => {
+        const timer = window.setTimeout(resolve, 2000);
+        const onMeta = () => {
+          window.clearTimeout(timer);
+          resolve();
+        };
+        this.video.addEventListener('loadedmetadata', onMeta, { once: true });
+      });
+    }
+
+    try {
+      await this.video.play();
+    } catch {
+      // Some mobile browsers auto-start muted playsinline streams even if play() throws AbortError
+    }
+
+    for (let i = 0; i < 40; i++) {
       if (this.video.readyState >= 2 && this.video.videoWidth > 0) break;
-      await new Promise((r) => setTimeout(r, 30));
+      await new Promise((r) => setTimeout(r, 50));
     }
   }
 
   /**
    * Detects pure greyscale streams (Depth Z16 / IR GREY from RealSense etc.) by sampling chroma.
+   * Ignores dark/black warmup frames so normal cameras are never misclassified.
    */
   private async isCurrentVideoGrayscale(): Promise<boolean> {
     if (this.video.readyState < 2 || this.video.videoWidth <= 0) return false;
-    await new Promise((r) => setTimeout(r, 140));
+    await new Promise((r) => setTimeout(r, 180));
     const probe = document.createElement('canvas');
     probe.width = 32;
     probe.height = 24;
@@ -602,16 +802,21 @@ export class HandTracker {
     const data = ctx.getImageData(0, 0, 32, 24).data;
     let maxChroma = 0;
     let sumChroma = 0;
+    let maxLuma = 0;
     let samples = 0;
     for (let i = 0; i < data.length; i += 4) {
       const r = data[i];
       const g = data[i + 1];
       const b = data[i + 2];
-      const chroma = Math.max(r, g, b) - Math.min(r, g, b);
+      const luma = Math.max(r, g, b);
+      if (luma > maxLuma) maxLuma = luma;
+      const chroma = luma - Math.min(r, g, b);
       if (chroma > maxChroma) maxChroma = chroma;
       sumChroma += chroma;
       samples++;
     }
+    // Never treat an unexposed/black camera warmup frame as a greyscale Depth stream
+    if (maxLuma < 24) return false;
     const avgChroma = samples > 0 ? sumChroma / samples : 0;
     return maxChroma <= 3 && avgChroma <= 1.0;
   }
@@ -640,6 +845,22 @@ export class HandTracker {
     this.pointerJustPressed = false;
   }
 
+  private kickOffRtmDetection(videoW: number, videoH: number): void {
+    if (this.rtmBusy || !this.rtmEngine.isReady()) return;
+    this.rtmBusy = true;
+    void this.rtmEngine
+      .detect(this.video, videoW, videoH)
+      .then((dets) => {
+        this.pendingRtmResult = { dets, nowMs: performance.now() };
+      })
+      .catch(() => {
+        // Ignore transient frame errors
+      })
+      .finally(() => {
+        this.rtmBusy = false;
+      });
+  }
+
   /**
    * Runs one update tick and returns tracked hands in canvas pixel coordinates.
    * Guarantees `justPinched` is true for AT MOST ONE frame per OPEN -> PINCH transition.
@@ -659,7 +880,7 @@ export class HandTracker {
       return this.updateMouseHand(nowMs);
     }
 
-    if (!this.landmarker || !this.stream || this.video.readyState < 2) {
+    if (!this.stream || this.video.readyState < 2) {
       return [];
     }
 
@@ -676,10 +897,31 @@ export class HandTracker {
       }
     }
 
-    if (this.video.currentTime !== this.lastVideoTime) {
-      this.lastVideoTime = this.video.currentTime;
-      const result = this.landmarker.detectForVideo(this.video, nowMs);
+    let rawDets: Array<{ lms: Landmark2D[]; score: number }> | null = null;
 
+    if (this.activeEngine === 'rtmpose' && this.rtmEngine.isReady()) {
+      // Consume latest completed async RTMPose inference result if available
+      if (this.pendingRtmResult) {
+        rawDets = this.pendingRtmResult.dets.map((d) => ({ lms: d.landmarks, score: d.score }));
+        this.pendingRtmResult = null;
+      }
+      // Schedule next async RTMPose frame if video advanced & worker isn't busy
+      if (this.video.currentTime !== this.lastVideoTime && !this.rtmBusy) {
+        this.lastVideoTime = this.video.currentTime;
+        this.kickOffRtmDetection(videoW, videoH);
+      }
+    } else if (this.landmarker) {
+      if (this.video.currentTime !== this.lastVideoTime) {
+        this.lastVideoTime = this.video.currentTime;
+        const result = this.landmarker.detectForVideo(this.video, nowMs);
+        rawDets = (result.landmarks || []).slice(0, 2).map((lms, idx) => ({
+          lms,
+          score: result.handedness?.[idx]?.[0]?.score ?? 0.9,
+        }));
+      }
+    }
+
+    if (rawDets !== null) {
       this.detectCount++;
       if (nowMs - this.fpsWindowStart >= 1000) {
         this.currentFps = Math.round((this.detectCount * 1000) / (nowMs - this.fpsWindowStart));
@@ -690,16 +932,14 @@ export class HandTracker {
         }
       }
 
-      const rawHands = result.landmarks || [];
       const cover = getVideoCoverRect(videoW, videoH, canvasW, canvasH);
       const tSec = nowMs / 1000;
 
-      const mapped = rawHands.slice(0, 2).map((lms, idx) => {
-        const wrist = lms[0];
+      const mapped = rawDets.slice(0, 2).map((d) => {
+        const wrist = d.lms[0];
         const wx = cover.drawX + (options.mirrorCamera ? 1 - wrist.x : wrist.x) * cover.drawW;
         const wy = cover.drawY + (options.flipVertical ? 1 - wrist.y : wrist.y) * cover.drawH;
-        const score = result.handedness?.[idx]?.[0]?.score ?? 0.9;
-        return { lms, wx, wy, score };
+        return { lms: d.lms, wx, wy, score: d.score };
       });
 
       const usedSlots = new Set<number>();
@@ -711,14 +951,14 @@ export class HandTracker {
         for (let s = 0; s < this.slots.length; s++) {
           if (usedSlots.has(s)) continue;
           const prev = this.slots[s].lastHand;
-          if (!prev || nowMs - this.slots[s].lastSeenMs > 500) continue;
+          if (!prev || nowMs - this.slots[s].lastSeenMs > 550) continue;
           const dist = Math.hypot(mapped[d].wx - prev.landmarks[0].x, mapped[d].wy - prev.landmarks[0].y);
           if (dist < bestDist) {
             bestDist = dist;
             bestSlot = s;
           }
         }
-        if (bestSlot >= 0 && bestDist < Math.max(canvasW, canvasH) * 0.35) {
+        if (bestSlot >= 0 && bestDist < Math.max(canvasW, canvasH) * 0.38) {
           usedSlots.add(bestSlot);
           assignments.push({ slotIdx: bestSlot, detIdx: d });
         }
@@ -739,7 +979,7 @@ export class HandTracker {
         const slot = this.slots[slotIdx];
         const det = mapped[detIdx];
 
-        if (nowMs - slot.lastSeenMs > 400) {
+        if (nowMs - slot.lastSeenMs > 450) {
           slot.landmarkFilters.forEach((f) => f.reset());
           slot.pinchPointFilter.reset();
           slot.pinchRatioFilter.reset();

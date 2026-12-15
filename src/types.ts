@@ -237,6 +237,7 @@ export interface TrackedHand {
 export type GamePhase = 'standby' | 'calibration' | 'countdown' | 'playing' | 'results';
 
 export type CameraFacingMode = 'user' | 'environment';
+export type HandModelMode = 'rtmpose' | 'mediapipe';
 
 export interface CameraDeviceInfo {
   deviceId: string;
@@ -261,6 +262,7 @@ export interface GameSettings {
   flipVertical: boolean;
   muted: boolean;
   speedBonus: boolean; // optional toggle; default false to strictly keep +10 stable per PRD Sec 9
+  handModel: HandModelMode; // 'rtmpose' (glove-resilient default) | 'mediapipe' (lightweight GPU)
   cameraSelection: CameraSelection;
 }
 
@@ -275,6 +277,7 @@ export const DEFAULT_SETTINGS: GameSettings = {
   flipVertical: false,
   muted: false,
   speedBonus: false,
+  handModel: 'rtmpose',
   cameraSelection: {
     mode: 'facing',
     facingMode: 'user',

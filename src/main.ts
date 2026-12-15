@@ -17,6 +17,7 @@ import {
   type CameraSelection,
   type GamePhase,
   type GameSettings,
+  type HandModelMode,
   type LeaderboardEntry,
   type RoundStats,
 } from './types';
@@ -162,6 +163,7 @@ const btnClearBoard = el<HTMLButtonElement>('btn-clear-board');
 const btnRefreshCams = el<HTMLButtonElement>('btn-refresh-cams');
 
 const setCameraSelect = el<HTMLSelectElement>('set-camera-select');
+const setHandModel = el<HTMLSelectElement>('set-hand-model');
 const setPinchTh = el<HTMLInputElement>('set-pinch-th');
 const valPinchTh = el<HTMLElement>('val-pinch-th');
 const setBaseScore = el<HTMLInputElement>('set-base-score');
@@ -181,7 +183,7 @@ let settings = loadSettings();
 const sound = new SoundEngine();
 sound.setMuted(settings.muted);
 
-const tracker = new HandTracker(videoEl);
+const tracker = new HandTracker(videoEl, settings.handModel);
 let lastResultEntryId: string | null = null;
 let autoResetInterval: number | null = null;
 let autoResetRemaining = 15;
@@ -644,6 +646,7 @@ btnFullscreen.addEventListener('click', () => {
 // Settings modal
 function populateSettingsForm(): void {
   populateCameraSelects(tracker.getDevices());
+  setHandModel.value = settings.handModel;
   setPinchTh.value = String(settings.pinchCloseThreshold);
   valPinchTh.textContent = settings.pinchCloseThreshold.toFixed(2);
   setBaseScore.value = String(settings.baseScore);
@@ -680,13 +683,16 @@ btnCloseSettings.addEventListener('click', () => {
 
 btnSaveSettings.addEventListener('click', async () => {
   const prevEncoded = encodeCameraSelection(settings.cameraSelection);
+  const prevModel = settings.handModel;
   const nextCameraSel = decodeCameraSelection(setCameraSelect.value, tracker.getDevices());
   const nextEncoded = encodeCameraSelection(nextCameraSel);
+  const nextModel: HandModelMode = setHandModel.value === 'mediapipe' ? 'mediapipe' : 'rtmpose';
 
   const closeTh = Math.max(0.22, Math.min(0.5, Number(setPinchTh.value) || 0.38));
   settings = {
     ...settings,
     cameraSelection: nextCameraSel,
+    handModel: nextModel,
     pinchCloseThreshold: closeTh,
     pinchOpenThreshold: Math.min(0.68, closeTh + 0.14),
     baseScore: Math.max(0, Math.min(500, Number(setBaseScore.value) || 100)),
@@ -701,6 +707,9 @@ btnSaveSettings.addEventListener('click', async () => {
   populateCameraSelects(tracker.getDevices());
   modalSettings.classList.add('hidden');
 
+  if (prevModel !== nextModel) {
+    await tracker.setModelMode(nextModel);
+  }
   if (prevEncoded !== nextEncoded && !tracker.isMouseFallback() && tracker.getStatus().state === 'ready') {
     await tracker.switchCamera(nextCameraSel);
   }

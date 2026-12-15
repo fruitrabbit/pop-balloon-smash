@@ -42,9 +42,12 @@ body {
 
 .hidden-video {
   position: fixed;
-  width: 1px;
-  height: 1px;
-  opacity: 0;
+  top: 0;
+  left: 0;
+  width: 2px;
+  height: 2px;
+  opacity: 0.001;
+  z-index: -1;
   pointer-events: none;
 }
 

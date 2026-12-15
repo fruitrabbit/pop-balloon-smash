@@ -282,6 +282,16 @@
               </select>
             </div>
 
+            <div class="setting-block">
+              <div class="setting-label-row">
+                <span>AI 手部识别模型</span>
+              </div>
+              <select id="set-hand-model" class="cute-input cute-select setting-select-full">
+                <option value="rtmpose">🧤 RTMPose-Hand5（戴手套更稳 · 推荐）</option>
+                <option value="mediapipe">⚡ MediaPipe HandLandmarker（轻量高速）</option>
+              </select>
+            </div>
+
             <label class="setting-row">
               <span>捏合灵敏度（越小越需捏紧）<b id="val-pinch-th">0.38</b></span>
               <input id="set-pinch-th" type="range" min="0.24" max="0.50" step="0.02" value="0.38" />
