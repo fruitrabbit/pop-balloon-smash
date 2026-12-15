@@ -22,7 +22,7 @@ import {
   type RoundStats,
 } from './types';
 
-const SETTINGS_STORAGE_KEY = 'cyber_origin_pop_settings_v2';
+const SETTINGS_STORAGE_KEY = 'cyber_origin_pop_settings_v3';
 
 function loadSettings(): GameSettings {
   try {
@@ -209,34 +209,41 @@ function escapeHtml(text: string): string {
 function populateCameraSelects(devices: CameraDeviceInfo[]): void {
   const selects = [selectCameraStandby, selectCameraCalib, setCameraSelect];
   const currentEncoded = encodeCameraSelection(settings.cameraSelection);
+  const mobile = tracker.isMobile();
 
   for (const sel of selects) {
     sel.innerHTML = '';
 
-    const optFront = document.createElement('option');
-    optFront.value = 'facing:user';
-    optFront.textContent = '🤳 前置 / 电脑默认摄像头（自拍镜像）';
-    sel.appendChild(optFront);
+    if (mobile) {
+      const optFront = document.createElement('option');
+      optFront.value = 'facing:user';
+      optFront.textContent = '🤳 前置摄像头（自拍镜像）';
+      sel.appendChild(optFront);
 
-    const optRear = document.createElement('option');
-    optRear.value = 'facing:environment';
-    optRear.textContent = '📷 手机后置摄像头（实景非镜像）';
-    sel.appendChild(optRear);
+      const optRear = document.createElement('option');
+      optRear.value = 'facing:environment';
+      optRear.textContent = '📷 后置摄像头（实景非镜像）';
+      sel.appendChild(optRear);
+    } else {
+      const optAuto = document.createElement('option');
+      optAuto.value = 'facing:user';
+      optAuto.textContent = '🎨 自动选择彩色 RGB 摄像头（推荐）';
+      sel.appendChild(optAuto);
 
-    const usableDevices = devices.filter((d) => d.deviceId);
-    if (usableDevices.length > 0) {
-      const group = document.createElement('optgroup');
-      group.label = `已检测到 ${usableDevices.length} 个具体设备（支持外接 USB 摄像头）`;
-      for (const dev of usableDevices) {
-        const opt = document.createElement('option');
-        opt.value = `device:${dev.deviceId}`;
-        opt.textContent = dev.label;
-        group.appendChild(opt);
+      const usableDevices = devices.filter((d) => d.deviceId);
+      if (usableDevices.length > 0) {
+        const group = document.createElement('optgroup');
+        group.label = `已检测到 ${usableDevices.length} 个摄像头设备`;
+        for (const dev of usableDevices) {
+          const opt = document.createElement('option');
+          opt.value = `device:${dev.deviceId}`;
+          opt.textContent = dev.label;
+          group.appendChild(opt);
+        }
+        sel.appendChild(group);
       }
-      sel.appendChild(group);
     }
 
-    // Select current saved preference if present, else fallback to facing:user
     const hasMatch = Array.from(sel.options).some((o) => o.value === currentEncoded);
     sel.value = hasMatch ? currentEncoded : 'facing:user';
   }
@@ -759,5 +766,5 @@ refreshStandbyBanner();
 showOnlyPhase('standby');
 engine.startLoop();
 
-// Warm up 2D hand-tracking model silently in background while on Standby
-window.setTimeout(() => tracker.preloadModel(), 800);
+// Immediately prefetch AI model weights into persistent Cache API at page boot
+tracker.preloadModel();

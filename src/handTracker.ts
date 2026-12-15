@@ -20,9 +20,10 @@ export interface VideoCoverRect {
 }
 
 /**
- * Computes object-fit: cover rectangle so video rendering and 2D hand coordinates
- * match 1:1 with zero stretch or offset on any viewport aspect ratio (PC landscape,
- * mobile portrait/landscape, or external 4:3 / 16:9 USB cameras).
+ * Computes natural uncropped stage rectangle (object-fit: contain) so the full camera
+ * field of view is ALWAYS visible without telephoto zoom or hand cut-off, while keeping
+ * video rendering and 2D hand landmarks 1:1 aligned on any viewport (PC 16:9, Mobile 9:16,
+ * or 4:3 external USB cameras like RealSense D405).
  */
 export function getVideoCoverRect(
   videoW: number,
@@ -33,7 +34,8 @@ export function getVideoCoverRect(
   if (videoW <= 0 || videoH <= 0) {
     return { drawX: 0, drawY: 0, drawW: canvasW, drawH: canvasH };
   }
-  const scale = Math.max(canvasW / videoW, canvasH / videoH);
+  const padFactor = canvasW >= 720 ? 0.94 : 0.98;
+  const scale = Math.min((canvasW * padFactor) / videoW, (canvasH * padFactor) / videoH);
   const drawW = videoW * scale;
   const drawH = videoH * scale;
   const drawX = (canvasW - drawW) * 0.5;
@@ -133,6 +135,7 @@ export class HandTracker {
   private statusListeners: Array<(status: CameraStatus) => void> = [];
   private deviceListeners: Array<(devices: CameraDeviceInfo[]) => void> = [];
   private devices: CameraDeviceInfo[] = [];
+  private probedStreamKinds = new Map<string, 'rgb' | 'gray'>();
   private currentSelection: CameraSelection = { mode: 'facing', facingMode: 'user', deviceId: '' };
 
   // FPS tracking
@@ -254,6 +257,12 @@ export class HandTracker {
           seen.set(item.baseLabel, n);
           label = `${item.baseLabel} (#${n})`;
         }
+        const probed = this.probedStreamKinds.get(item.deviceId);
+        if (probed === 'rgb') {
+          label = `🎨 [RGB 彩色] ${label}`;
+        } else if (probed === 'gray') {
+          label = `⬛ [深度/黑白] ${label}`;
+        }
         return {
           deviceId: item.deviceId,
           label,
@@ -293,16 +302,20 @@ export class HandTracker {
   }
 
   /**
-   * Silently preloads the selected AI hand model on Desktop Standby.
-   * Skipped on mobile so mobile camera permission opens with zero CPU/RAM contention.
+   * Immediately prefetches AI model weights into persistent Cache API at page boot
+   * (zero WASM RAM spike on mobile; full WASM session warmup on desktop).
    */
   public preloadModel(): void {
-    if (isMobileBrowser()) return;
     if (this.requestedModel === 'rtmpose') {
-      void this.rtmEngine.init().catch(() => {
-        void this.ensureMediaPipeLandmarker().catch(() => {});
-      });
-    } else {
+      if (isMobileBrowser()) {
+        // Mobile: prefetch weights into Cache API in background without compiling WASM yet
+        void this.rtmEngine.prefetchWeights().catch(() => {});
+      } else {
+        void this.rtmEngine.init().catch(() => {
+          void this.ensureMediaPipeLandmarker().catch(() => {});
+        });
+      }
+    } else if (!isMobileBrowser()) {
       void this.ensureMediaPipeLandmarker().catch(() => {});
     }
   }
@@ -386,17 +399,35 @@ export class HandTracker {
 
   private async ensureSelectedModelReady(): Promise<{ engineLabel: string; delegate: 'GPU' | 'CPU' }> {
     if (this.requestedModel === 'rtmpose') {
+      let unsubProgress: (() => void) | null = null;
       if (!this.rtmEngine.isReady()) {
+        const initPct = this.rtmEngine.getProgressPct();
         this.setStatus({
           state: 'loading',
-          message: '正在加载 RTMPose-Hand5 手套增强识别模型（首次约 5–15 秒，之后自动缓存）…',
+          message:
+            initPct > 0
+              ? `正在加载手套增强识别模型 ${initPct}%（首次下载后自动本地缓存）…`
+              : '正在加载手套增强识别模型（首次下载后自动本地缓存）…',
+        });
+        unsubProgress = this.rtmEngine.onProgress((pct) => {
+          if (this.status.state === 'loading') {
+            this.setStatus({
+              state: 'loading',
+              message:
+                pct >= 93
+                  ? '正在初始化 2D 手部识别引擎…'
+                  : `正在加载手套增强识别模型 ${pct}%（之后自动缓存秒开）…`,
+            });
+          }
         });
       }
       try {
         await this.rtmEngine.init();
+        unsubProgress?.();
         this.activeEngine = 'rtmpose';
         return { engineLabel: 'RTMPose-Hand5', delegate: 'CPU' };
       } catch {
+        unsubProgress?.();
         // Automatic seamless fallback to glove-tuned MediaPipe if ONNX WASM fails
         this.setStatus({
           state: 'loading',
@@ -478,7 +509,10 @@ export class HandTracker {
     }
 
     await this.refreshCameras();
-    const validWithIds = this.devices.filter((d) => Boolean(d.deviceId));
+    // Skip known greyscale Depth/IR streams during quick camera cycle!
+    const allValid = this.devices.filter((d) => Boolean(d.deviceId));
+    const rgbPreferred = allValid.filter((d) => this.probedStreamKinds.get(d.deviceId) !== 'gray');
+    const validWithIds = rgbPreferred.length >= 1 ? rgbPreferred : allValid;
     if (validWithIds.length >= 2) {
       const currentId = this.status.activeDeviceId || this.currentSelection.deviceId;
       const curIdx = validWithIds.findIndex((d) => d.deviceId === currentId);
@@ -656,8 +690,24 @@ export class HandTracker {
 
     // 1. Open webcam stream if needed
     if (!this.stream || !this.stream.active) {
+      // On Desktop auto-select, prefer any already-known RGB device or explicitly RGB-labeled camera first!
+      let initialSel = sel;
+      if (!isMobileBrowser() && sel.mode === 'facing' && this.devices.length >= 2) {
+        const knownRgb =
+          this.devices.find((d) => d.deviceId && this.probedStreamKinds.get(d.deviceId) === 'rgb') ||
+          this.devices.find(
+            (d) =>
+              d.deviceId &&
+              /(rgb|color|彩色)/i.test(d.label) &&
+              !/(depth|ir|infrared)/i.test(d.label)
+          );
+        if (knownRgb) {
+          initialSel = { mode: 'device', facingMode: 'user', deviceId: knownRgb.deviceId };
+        }
+      }
+
       try {
-        this.stream = await this.openCameraStream(sel);
+        this.stream = await this.openCameraStream(initialSel);
         await this.attachStreamToVideo(this.stream);
       } catch (err) {
         this.stopStream();
@@ -671,39 +721,82 @@ export class HandTracker {
       // Re-enumerate devices now that permission is granted so real USB / Front / Rear labels appear
       const allDevs = await this.refreshCameras();
 
-      // Smart RGB auto-selection ONLY for multi-stream external depth/IR cameras (e.g., Intel RealSense)
-      // NEVER run on smartphones where front/rear lenses start with dark auto-exposure warmup frames!
+      // Bulletproof RGB auto-selection on Desktop:
+      // RealSense D405/D435/etc. expose Z16 Depth (avgChroma=0) + IR GREY (avgChroma=0) + RGB Color (avgChroma~80)
+      // under identical labels! Probe & ALWAYS pick the highest-chroma RGB stream unless user explicitly chose a known gray stream.
       const curTrack = this.stream.getVideoTracks()[0];
       const curLabel = curTrack?.label || '';
-      if (
-        !isMobileBrowser() &&
-        sel.mode === 'facing' &&
-        allDevs.length >= 2 &&
-        isDepthOrIrCameraLabel(curLabel)
-      ) {
-        const isGray = await this.isCurrentVideoGrayscale();
-        if (isGray) {
-          const curDevId = curTrack?.getSettings?.()?.deviceId || '';
-          const otherDevs = allDevs.filter((d) => d.deviceId && d.deviceId !== curDevId);
-          for (const candidate of otherDevs) {
-            try {
-              this.stopStream();
-              const probeSel: CameraSelection = {
-                mode: 'device',
-                facingMode: candidate.kindHint === 'rear' ? 'environment' : 'user',
-                deviceId: candidate.deviceId,
-              };
-              const probeStream = await this.openCameraStream(probeSel);
-              this.stream = probeStream;
-              await this.attachStreamToVideo(probeStream);
-              const stillGray = await this.isCurrentVideoGrayscale();
-              if (!stillGray) {
-                this.currentSelection = probeSel;
-                break;
+      const curDevId = curTrack?.getSettings?.()?.deviceId || '';
+      const userExplicitlyPickedGray =
+        sel.mode === 'device' && Boolean(sel.deviceId) && this.probedStreamKinds.get(sel.deviceId) === 'gray';
+
+      if (!isMobileBrowser() && allDevs.length >= 2 && !userExplicitlyPickedGray) {
+        const shouldCheckChroma = sel.mode === 'facing' || isDepthOrIrCameraLabel(curLabel);
+        if (shouldCheckChroma) {
+          const curStats = await this.measureVideoChroma();
+          const curIsGray = curStats.maxLuma >= 12 && curStats.avgChroma < 4.0;
+          if (curDevId && curStats.maxLuma >= 12) {
+            this.probedStreamKinds.set(curDevId, curIsGray ? 'gray' : 'rgb');
+          }
+
+          if (curIsGray) {
+            this.setStatus({ state: 'loading', message: '检测到黑白深度流，正在自动切换至彩色 RGB 摄像头…' });
+            let bestSel: CameraSelection | null = null;
+            let bestChroma = curStats.avgChroma;
+            let activeMatchesBest = false;
+
+            const otherDevs = allDevs.filter((d) => d.deviceId && d.deviceId !== curDevId);
+            // Prioritize devices whose label mentions RGB/Color
+            otherDevs.sort((a, b) => {
+              const aRgb = /(rgb|color|彩色)/i.test(a.label) ? 1 : 0;
+              const bRgb = /(rgb|color|彩色)/i.test(b.label) ? 1 : 0;
+              return bRgb - aRgb;
+            });
+
+            for (const candidate of otherDevs) {
+              try {
+                this.stopStream();
+                const probeSel: CameraSelection = {
+                  mode: 'device',
+                  facingMode: candidate.kindHint === 'rear' ? 'environment' : 'user',
+                  deviceId: candidate.deviceId,
+                };
+                const probeStream = await this.openCameraStream(probeSel);
+                this.stream = probeStream;
+                await this.attachStreamToVideo(probeStream);
+                const stats = await this.measureVideoChroma();
+                const isRgb = stats.maxLuma >= 12 && stats.avgChroma >= 4.0;
+                this.probedStreamKinds.set(candidate.deviceId, isRgb ? 'rgb' : 'gray');
+
+                if (stats.avgChroma > bestChroma) {
+                  bestChroma = stats.avgChroma;
+                  bestSel = probeSel;
+                  activeMatchesBest = true;
+                } else {
+                  activeMatchesBest = false;
+                }
+                if (isRgb) {
+                  this.currentSelection = probeSel;
+                  break;
+                }
+              } catch {
+                activeMatchesBest = false;
               }
-            } catch {
-              // Try next videoinput device
             }
+
+            if (bestSel && !activeMatchesBest) {
+              try {
+                this.stopStream();
+                this.stream = await this.openCameraStream(bestSel);
+                await this.attachStreamToVideo(this.stream);
+                this.currentSelection = bestSel;
+              } catch {
+                // keep whatever stream is open
+              }
+            }
+            await this.refreshCameras();
+          } else {
+            await this.refreshCameras();
           }
         }
       }
@@ -787,38 +880,48 @@ export class HandTracker {
   }
 
   /**
-   * Detects pure greyscale streams (Depth Z16 / IR GREY from RealSense etc.) by sampling chroma.
-   * Ignores dark/black warmup frames so normal cameras are never misclassified.
+   * Measures color chroma & luminance on the active video stream to distinguish
+   * real RGB color streams (avgChroma typically 15..100+) from B&W Depth/IR streams (avgChroma ~0).
    */
-  private async isCurrentVideoGrayscale(): Promise<boolean> {
-    if (this.video.readyState < 2 || this.video.videoWidth <= 0) return false;
-    await new Promise((r) => setTimeout(r, 180));
-    const probe = document.createElement('canvas');
-    probe.width = 32;
-    probe.height = 24;
-    const ctx = probe.getContext('2d', { willReadFrequently: true });
-    if (!ctx) return false;
-    ctx.drawImage(this.video, 0, 0, 32, 24);
-    const data = ctx.getImageData(0, 0, 32, 24).data;
-    let maxChroma = 0;
-    let sumChroma = 0;
-    let maxLuma = 0;
-    let samples = 0;
-    for (let i = 0; i < data.length; i += 4) {
-      const r = data[i];
-      const g = data[i + 1];
-      const b = data[i + 2];
-      const luma = Math.max(r, g, b);
-      if (luma > maxLuma) maxLuma = luma;
-      const chroma = luma - Math.min(r, g, b);
-      if (chroma > maxChroma) maxChroma = chroma;
-      sumChroma += chroma;
-      samples++;
+  private async measureVideoChroma(): Promise<{ avgChroma: number; maxChroma: number; maxLuma: number }> {
+    if (this.video.readyState < 2 || this.video.videoWidth <= 0) {
+      return { avgChroma: 50, maxChroma: 50, maxLuma: 0 };
     }
-    // Never treat an unexposed/black camera warmup frame as a greyscale Depth stream
-    if (maxLuma < 24) return false;
-    const avgChroma = samples > 0 ? sumChroma / samples : 0;
-    return maxChroma <= 3 && avgChroma <= 1.0;
+    // Wait up to ~300ms for a non-black exposed frame
+    const probe = document.createElement('canvas');
+    probe.width = 64;
+    probe.height = 48;
+    const ctx = probe.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return { avgChroma: 50, maxChroma: 50, maxLuma: 0 };
+
+    let last = { avgChroma: 0, maxChroma: 0, maxLuma: 0 };
+    for (let attempt = 0; attempt < 3; attempt++) {
+      await new Promise((r) => setTimeout(r, attempt === 0 ? 220 : 120));
+      ctx.drawImage(this.video, 0, 0, 64, 48);
+      const data = ctx.getImageData(0, 0, 64, 48).data;
+      let maxChroma = 0;
+      let sumChroma = 0;
+      let maxLuma = 0;
+      let samples = 0;
+      for (let i = 0; i < data.length; i += 4) {
+        const r = data[i];
+        const g = data[i + 1];
+        const b = data[i + 2];
+        const luma = Math.max(r, g, b);
+        if (luma > maxLuma) maxLuma = luma;
+        const chroma = luma - Math.min(r, g, b);
+        if (chroma > maxChroma) maxChroma = chroma;
+        sumChroma += chroma;
+        samples++;
+      }
+      last = {
+        avgChroma: samples > 0 ? sumChroma / samples : 0,
+        maxChroma,
+        maxLuma,
+      };
+      if (last.maxLuma >= 12) break;
+    }
+    return last;
   }
 
   private resetAllFilters(): void {

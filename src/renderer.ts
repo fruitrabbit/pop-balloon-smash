@@ -126,29 +126,60 @@ export class GameRenderer {
     const ctx = this.ctx;
     const { width, height, video, hasVideo, mirrorCamera, flipVertical, phase, nowMs } = state;
 
+    // Always paint dreamy pastel candy sky underneath so uncropped camera margins look adorable!
+    const sky = ctx.createLinearGradient(0, 0, width, height);
+    sky.addColorStop(0, '#FFDDF0');
+    sky.addColorStop(0.48, '#DFF4FF');
+    sky.addColorStop(1, '#FFF3C4');
+    ctx.fillStyle = sky;
+    ctx.fillRect(0, 0, width, height);
+
     if (hasVideo && video && video.readyState >= 2 && video.videoWidth > 0) {
-      const cover = getVideoCoverRect(video.videoWidth, video.videoHeight, width, height);
+      const rect = getVideoCoverRect(video.videoWidth, video.videoHeight, width, height);
+      const frameRadius = Math.min(26, Math.min(rect.drawW, rect.drawH) * 0.05);
+
+      // Soft pastel drop shadow behind the uncropped camera stage window
       ctx.save();
-      let dx = cover.drawX;
-      let dy = cover.drawY;
+      ctx.shadowColor = 'rgba(255, 110, 178, 0.24)';
+      ctx.shadowBlur = 24;
+      ctx.fillStyle = '#FFFFFF';
+      this.roundRect(ctx, rect.drawX - 4, rect.drawY - 4, rect.drawW + 8, rect.drawH + 8, frameRadius + 4);
+      ctx.fill();
+      ctx.restore();
+
+      // Clipped uncropped live RGB camera feed (100% natural FOV, zero zoom/cropping!)
+      ctx.save();
+      this.roundRect(ctx, rect.drawX, rect.drawY, rect.drawW, rect.drawH, frameRadius);
+      ctx.clip();
+
+      let dx = rect.drawX;
+      let dy = rect.drawY;
       if (mirrorCamera) {
         ctx.translate(width, 0);
         ctx.scale(-1, 1);
-        dx = width - cover.drawX - cover.drawW;
+        dx = width - rect.drawX - rect.drawW;
       }
       if (flipVertical) {
         ctx.translate(0, height);
         ctx.scale(1, -1);
-        dy = height - cover.drawY - cover.drawH;
+        dy = height - rect.drawY - rect.drawH;
       }
-      ctx.drawImage(video, dx, dy, cover.drawW, cover.drawH);
+      ctx.drawImage(video, dx, dy, rect.drawW, rect.drawH);
+      ctx.restore();
+
+      // Cute crisp white sticker frame around the camera feed
+      ctx.save();
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)';
+      ctx.lineWidth = 5;
+      this.roundRect(ctx, rect.drawX, rect.drawY, rect.drawW, rect.drawH, frameRadius);
+      ctx.stroke();
       ctx.restore();
 
       // Layer 1: Dreamy kawaii cotton-candy pastel photo-booth veil over real camera
-      const veilAlpha = phase === 'standby' ? 0.46 : 0.30;
+      const veilAlpha = phase === 'standby' ? 0.42 : 0.24;
       const grad = ctx.createLinearGradient(0, 0, width, height);
       grad.addColorStop(0, `rgba(255, 206, 234, ${veilAlpha})`);
-      grad.addColorStop(0.5, `rgba(222, 244, 255, ${veilAlpha * 0.76})`);
+      grad.addColorStop(0.5, `rgba(222, 244, 255, ${veilAlpha * 0.72})`);
       grad.addColorStop(1, `rgba(255, 240, 192, ${veilAlpha})`);
       ctx.fillStyle = grad;
       ctx.fillRect(0, 0, width, height);
@@ -171,14 +202,6 @@ export class GameRenderer {
       // Layer 3: Cute cartoon atmosphere overlay (fluffy clouds, pastel rainbow, twinkling stars & hearts!)
       this.drawCuteCameraAtmosphere(width, height, nowMs, false);
     } else {
-      // Cute dreamy pastel candy sky (standby before camera or touch/mouse mode)
-      const sky = ctx.createLinearGradient(0, 0, width, height);
-      sky.addColorStop(0, '#FFDDF0');
-      sky.addColorStop(0.45, '#DFF4FF');
-      sky.addColorStop(1, '#FFF3C4');
-      ctx.fillStyle = sky;
-      ctx.fillRect(0, 0, width, height);
-
       this.drawCuteCameraAtmosphere(width, height, nowMs, true);
     }
   }

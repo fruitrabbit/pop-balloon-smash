@@ -1,5 +1,5 @@
 import { SoundEngine } from './audio';
-import { HandTracker } from './handTracker';
+import { getVideoCoverRect, HandTracker } from './handTracker';
 import { GameRenderer } from './renderer';
 import {
   BALLOON_COLORS,
@@ -370,33 +370,35 @@ export class GameEngine {
       : Math.max(36, Math.min(54, minDim * 0.064));
     const radius = baseScale * radiusFactor;
 
-    const padX = radius + (this.isCompactViewport() ? 16 : 28);
-    const topSafe = this.getPlayfieldTopSafe();
-    const botSafe = this.height - radius - (this.isCompactViewport() ? 58 : 34);
+    const bounds = this.getPlayfieldBounds();
+    const minX = bounds.left + radius;
+    const maxX = Math.max(minX + 60, bounds.right - radius);
+    const minY = bounds.top + radius;
+    const maxY = Math.max(minY + 60, bounds.bottom - radius);
 
     let x: number;
     let y: number;
     let angle: number;
 
     if (initialPlacement) {
-      x = padX + Math.random() * Math.max(100, this.width - padX * 2);
-      y = topSafe + Math.random() * Math.max(100, botSafe - topSafe);
+      x = minX + Math.random() * (maxX - minX);
+      y = minY + Math.random() * (maxY - minY);
       angle = Math.random() * Math.PI * 2;
     } else {
-      // Spawn smoothly from bottom or left/right edges into the playfield
+      // Spawn smoothly from bottom or left/right edges into the reachable camera playfield
       const edge = Math.random();
       if (edge < 0.5) {
-        x = padX + Math.random() * Math.max(100, this.width - padX * 2);
-        y = this.height + radius * 0.8;
-        angle = -Math.PI / 2 + (Math.random() - 0.5) * 0.9;
+        x = minX + Math.random() * (maxX - minX);
+        y = bounds.bottom + radius * 0.75;
+        angle = -Math.PI / 2 + (Math.random() - 0.5) * 0.85;
       } else if (edge < 0.75) {
-        x = -radius * 0.8;
-        y = topSafe + Math.random() * Math.max(100, botSafe - topSafe);
-        angle = (Math.random() - 0.5) * 0.9;
+        x = bounds.left - radius * 0.6;
+        y = minY + Math.random() * (maxY - minY);
+        angle = (Math.random() - 0.5) * 0.85;
       } else {
-        x = this.width + radius * 0.8;
-        y = topSafe + Math.random() * Math.max(100, botSafe - topSafe);
-        angle = Math.PI + (Math.random() - 0.5) * 0.9;
+        x = bounds.right + radius * 0.6;
+        y = minY + Math.random() * (maxY - minY);
+        angle = Math.PI + (Math.random() - 0.5) * 0.85;
       }
     }
 
@@ -600,13 +602,48 @@ export class GameEngine {
     }
   }
 
-  private updateBalloons(dt: number, nowMs: number): void {
-    const topSafe = this.getPlayfieldTopSafe();
+  /**
+   * Keeps gameplay balloons strictly inside the reachable live camera window (so 100% of
+   * balloons can be popped by the player's hand even when the uncropped 4:3 camera has side margins).
+   */
+  private getPlayfieldBounds(): { left: number; right: number; top: number; bottom: number } {
     const compact = this.isCompactViewport();
-    const botSafe = this.height - (compact ? 64 : 46);
-    const sidePad = compact ? 18 : 46;
-    const leftSafe = sidePad;
-    const rightSafe = this.width - sidePad;
+    const hudTop = this.getPlayfieldTopSafe();
+    const hudBot = this.height - (compact ? 64 : 46);
+    const sidePad = compact ? 16 : 32;
+
+    const video = this.tracker.getVideo();
+    const hasLiveVideo =
+      !this.tracker.isMouseFallback() &&
+      this.phase !== 'standby' &&
+      video &&
+      video.readyState >= 2 &&
+      video.videoWidth > 0;
+
+    if (hasLiveVideo) {
+      const rect = getVideoCoverRect(video.videoWidth, video.videoHeight, this.width, this.height);
+      return {
+        left: Math.max(sidePad, rect.drawX + 14),
+        right: Math.min(this.width - sidePad, rect.drawX + rect.drawW - 14),
+        top: Math.max(hudTop, rect.drawY + 14),
+        bottom: Math.min(hudBot, rect.drawY + rect.drawH - 14),
+      };
+    }
+
+    return {
+      left: sidePad,
+      right: this.width - sidePad,
+      top: hudTop,
+      bottom: hudBot,
+    };
+  }
+
+  private updateBalloons(dt: number, nowMs: number): void {
+    const bounds = this.getPlayfieldBounds();
+    const topSafe = bounds.top;
+    const botSafe = bounds.bottom;
+    const leftSafe = bounds.left;
+    const rightSafe = bounds.right;
 
     for (const b of this.balloons) {
       // Gentle random wandering steering (PRD Sec 5.3)
