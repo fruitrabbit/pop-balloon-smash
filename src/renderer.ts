@@ -477,8 +477,8 @@ export class GameRenderer {
       ctx.fillStyle = '#FFFFFF';
       ctx.strokeStyle = spec.dark;
       ctx.lineWidth = 4;
-      ctx.strokeText('试着捏爆我!', 0, -ry - 14);
-      ctx.fillText('试着捏爆我!', 0, -ry - 14);
+      ctx.strokeText('PINCH ME!', 0, -ry - 14);
+      ctx.fillText('PINCH ME!', 0, -ry - 14);
       ctx.restore();
     }
 
@@ -885,8 +885,8 @@ export class GameRenderer {
       ctx.fillStyle = '#EC4899';
       ctx.strokeStyle = '#FFFFFF';
       ctx.lineWidth = 3.5;
-      ctx.strokeText('卖萌♡', 0, -r.radius * 0.85);
-      ctx.fillText('卖萌♡', 0, -r.radius * 0.85);
+      ctx.strokeText('CUTE! ♡', 0, -r.radius * 0.85);
+      ctx.fillText('CUTE! ♡', 0, -r.radius * 0.85);
     } else if (r.kind === 'weiqu') {
       // 委屈: watery T﹏T eyes + quivering lip + sweat drop
       const quiver = Math.sin(nowMs * 0.05) * 1.5 * s;
@@ -917,8 +917,8 @@ export class GameRenderer {
       ctx.fillStyle = '#0284C7';
       ctx.strokeStyle = '#FFFFFF';
       ctx.lineWidth = 3.5;
-      ctx.strokeText('委屈T_T', 0, -r.radius * 0.85);
-      ctx.fillText('委屈T_T', 0, -r.radius * 0.85);
+      ctx.strokeText('AWW! T_T', 0, -r.radius * 0.85);
+      ctx.fillText('AWW! T_T', 0, -r.radius * 0.85);
     } else {
       // Poop comic splat badge
       ctx.font = `900 ${Math.round(28 * s)}px sans-serif`;
@@ -930,8 +930,8 @@ export class GameRenderer {
       ctx.fillStyle = '#EF4444';
       ctx.strokeStyle = '#FFFFFF';
       ctx.lineWidth = 4;
-      ctx.strokeText('中招啦!', 0, -r.radius * 0.9);
-      ctx.fillText('中招啦!', 0, -r.radius * 0.9);
+      ctx.strokeText('SPLAT!', 0, -r.radius * 0.9);
+      ctx.fillText('SPLAT!', 0, -r.radius * 0.9);
     }
 
     ctx.restore();
@@ -1088,7 +1088,7 @@ export class GameRenderer {
     if (showStateBadge) {
       const bx = hand.pinchX;
       const by = hand.pinchY - ringRadius - 28;
-      const label = isPinch ? 'PINCH 捏合!' : 'OPEN 张开';
+      const label = isPinch ? 'PINCH!' : 'OPEN';
       ctx.save();
       ctx.font = '900 13px "Nunito", "PingFang SC", "Microsoft YaHei", sans-serif';
       const tw = ctx.measureText(label).width;
@@ -1380,7 +1380,7 @@ export class GameRenderer {
   private drawNoHandHint(width: number, height: number, nowMs: number): void {
     const ctx = this.ctx;
     const bob = Math.sin(nowMs * 0.005) * 4;
-    const label = '👋 请将手举到摄像头画面中（张开 → 捏合爆破）';
+    const label = '👋 Raise your hand in view (OPEN → PINCH to POP!)';
     ctx.save();
     ctx.font = '800 14px "Nunito", "PingFang SC", "Microsoft YaHei", sans-serif';
     const tw = ctx.measureText(label).width;
