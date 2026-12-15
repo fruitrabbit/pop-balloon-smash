@@ -1,0 +1,364 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="theme-color" content="#FFE4F1" />
+    <title>POP! Balloon Smash · Cyber Origin CES 2027</title>
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='28' r='22' fill='%23FF6FA5'/%3E%3Cellipse cx='24' cy='20' rx='6' ry='3.5' transform='rotate(-30 24 20)' fill='white' fill-opacity='0.65'/%3E%3Cpath d='M32 50 Q28 57 34 62' stroke='%23FF6FA5' stroke-width='3' fill='none' stroke-linecap='round'/%3E%3C/svg%3E" />
+    <script type="module" crossorigin src="./assets/index--62Lj4YS.js"></script>
+    <link rel="stylesheet" crossorigin href="./assets/index-D2F_PEOu.css">
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <!-- Live hardware-composited camera stage layer (positioned 1:1 with getVideoCoverRect behind transparent canvas for instant iPhone Safari playback) -->
+      <video id="webcam" playsinline webkit-playsinline="true" muted autoplay class="camera-stage-video"></video>
+
+      <!-- Full-bleed interactive game canvas -->
+      <canvas id="game-canvas" class="game-canvas"></canvas>
+
+      <!-- Persistent corner controls (switch camera, flip vertical, sound, fullscreen, settings) -->
+      <div class="corner-controls">
+        <button id="btn-quick-flip-v" class="icon-pill hidden" title="上下翻转画面（倒置外接摄像头适用）" aria-label="上下翻转画面">↕️</button>
+        <button id="btn-quick-switch-cam" class="icon-pill hidden" title="切换摄像头（前置/后置/外接）" aria-label="切换摄像头">🔄</button>
+        <button id="btn-mute" class="icon-pill" title="开关音效" aria-label="开关音效">🔊</button>
+        <button id="btn-fullscreen" class="icon-pill" title="全屏显示" aria-label="全屏显示">⛶</button>
+        <button id="btn-settings" class="icon-pill" title="游戏与摄像头设置" aria-label="游戏与摄像头设置">⚙️</button>
+      </div>
+
+      <!-- ===================== PHASE 1: STANDBY ===================== -->
+      <section id="overlay-standby" class="overlay overlay-center">
+        <div class="cute-card standby-card">
+          <div class="brand-badge">CYBER ORIGIN · CES 2027</div>
+          <h1 class="game-title">
+            <span class="title-pop">POP!</span>
+            <span class="title-sub">Balloon Smash · 可爱气球大作战</span>
+          </h1>
+          <p class="tagline">支持手机 · 电脑 · 外接摄像头实时 2D 手部识别，轻轻一捏清脆爆破！</p>
+
+          <div class="rule-strip">
+            <div class="rule-chip rule-target">
+              <div class="rule-icon">🎯</div>
+              <div class="rule-text-wrap">
+                <div class="rule-title">目标颜色气球</div>
+                <div class="rule-desc"><strong>+10 分</strong> · 晶莹玻璃碴碎裂</div>
+              </div>
+            </div>
+            <div class="rule-chip rule-other">
+              <div class="rule-icon">💎</div>
+              <div class="rule-text-wrap">
+                <div class="rule-title">其他彩色气球</div>
+                <div class="rule-desc"><strong>+0 分</strong> · 卖萌/委屈表情干扰</div>
+              </div>
+            </div>
+            <div class="rule-chip rule-brown">
+              <div class="rule-icon">💩</div>
+              <div class="rule-text-wrap">
+                <div class="rule-title">棕色炸弹气球</div>
+                <div class="rule-desc"><strong>-10 分</strong> · 趣味喷粪特效警告</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="setup-rows">
+            <div class="player-row">
+              <label for="input-nickname" class="player-label">玩家昵称</label>
+              <input
+                id="input-nickname"
+                class="cute-input"
+                type="text"
+                maxlength="22"
+                placeholder="留空自动生成 (如 CES Player 001)"
+                autocomplete="off"
+              />
+            </div>
+
+            <div class="player-row">
+              <label for="select-camera-standby" class="player-label">摄像头源</label>
+              <select id="select-camera-standby" class="cute-input cute-select" aria-label="选择摄像头">
+                <option value="facing:user">🤳 前置 / 电脑默认摄像头（镜像）</option>
+                <option value="facing:environment">📷 手机后置摄像头（非镜像）</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="standby-actions">
+            <button id="btn-start-camera" class="btn-primary btn-xl">
+              <span>📷 开始游戏 · 摄像头手势</span>
+            </button>
+            <div class="secondary-actions">
+              <button id="btn-start-mouse" class="btn-soft">👆 触屏/鼠标体验</button>
+              <button id="btn-open-leaderboard" class="btn-soft">🏆 Top 10 排行榜</button>
+            </div>
+          </div>
+
+          <div id="standby-model-progress" class="model-progress-strip">
+            <div class="model-progress-meta">
+              <span id="standby-progress-label">⚡ 正在预加载 2D 手部识别引擎…</span>
+              <strong id="standby-progress-pct">0%</strong>
+            </div>
+            <div class="model-progress-track">
+              <div id="standby-progress-fill" class="model-progress-fill"></div>
+            </div>
+          </div>
+
+          <div id="standby-best" class="standby-best"></div>
+        </div>
+      </section>
+
+      <!-- Floating AI Model Initialization Progress Card (visible over live camera while loading) -->
+      <div id="model-loading-card" class="cute-card model-loading-card hidden" role="status" aria-live="polite">
+        <div class="model-loader-head">
+          <span class="model-loader-title" id="model-loader-title">🤖 正在初始化 2D 手部识别引擎</span>
+          <strong class="model-loader-pct" id="model-loader-pct">0%</strong>
+        </div>
+        <div class="model-progress-track model-progress-track-lg">
+          <div id="model-loader-fill" class="model-progress-fill"></div>
+        </div>
+        <div class="model-loader-sub" id="model-loader-sub">首次下载后自动写入本地缓存，下次秒开 ✨</div>
+      </div>
+
+      <!-- ============== PHASE 2: CALIBRATION & 15s RULES ============== -->
+      <section id="overlay-calibration" class="overlay hidden pointer-pass">
+        <div class="calib-top-bar">
+          <div class="calib-status-pill" id="calib-camera-status">
+            <span class="status-dot"></span>
+            <span id="calib-status-text">正在启动摄像头与 2D 手部检测…</span>
+          </div>
+          <div class="calib-timer-pill">
+            <span class="timer-caption">规则讲解</span>
+            <strong id="calib-countdown-num">15s</strong>
+          </div>
+        </div>
+
+        <div class="calib-bottom-dock">
+          <div class="cute-card calib-card">
+            <div class="calib-header-row">
+              <div class="target-preview-pill" id="calib-target-pill">
+                <span class="swatch-dot" id="calib-target-dot"></span>
+                <span id="calib-target-text">本轮目标：POP THE PINK! 捏爆粉色气球！</span>
+              </div>
+              <div class="hand-state-badge" id="calib-hand-badge">手势状态：等待伸手</div>
+            </div>
+
+            <div class="calib-tips">
+              <div class="calib-tip-item">
+                <span class="tip-step">1</span>
+                <span>把手放入镜头前，可先捏爆旁边的<strong>练习气球</strong>测试识别！</span>
+              </div>
+              <div class="calib-tip-item">
+                <span class="tip-step">2</span>
+                <span><strong>张开 → 捏合</strong>触发一次爆破，松开再捏；气球表情只是可爱干扰，<strong>只看颜色</strong>！</span>
+              </div>
+              <div class="calib-tip-item">
+                <span class="tip-step">3</span>
+                <span>基础分 <strong>100</strong>：目标色 <strong>+10</strong>，棕色 <strong>-10</strong>，其余 <strong>+0</strong>，限时 <strong>45 秒</strong>！</span>
+              </div>
+            </div>
+
+            <div class="calib-camera-row">
+              <select id="select-camera-calib" class="cute-input cute-select cute-select-sm" aria-label="切换摄像头源">
+                <option value="facing:user">🤳 前置 / 默认摄像头</option>
+                <option value="facing:environment">📷 手机后置摄像头</option>
+              </select>
+              <button id="btn-calib-switch-cam" class="btn-soft btn-sm btn-nowrap">🔄 切换镜头</button>
+              <button id="btn-calib-flip-v" class="btn-soft btn-sm btn-nowrap">↕️ 上下翻转</button>
+            </div>
+
+            <div class="calib-actions">
+              <button id="btn-skip-calib" class="btn-primary">⚡ 跳过讲解 · 立即开始</button>
+              <button id="btn-calib-mouse" class="btn-soft">👆 触屏/鼠标模式</button>
+              <button id="btn-calib-back" class="btn-ghost">返回待机</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================== PHASE 3: 3-2-1-GO! ================== -->
+      <section id="overlay-countdown" class="overlay hidden pointer-pass">
+        <div class="countdown-target-banner" id="countdown-target-banner">
+          <span class="swatch-dot" id="countdown-target-dot"></span>
+          <span id="countdown-target-text">POP THE PINK!</span>
+        </div>
+        <div class="countdown-center">
+          <div id="countdown-big-text" class="countdown-big">3</div>
+        </div>
+      </section>
+
+      <!-- ================== PHASE 4: PLAYING HUD ================== -->
+      <section id="overlay-playing" class="overlay hidden pointer-pass">
+        <header class="play-hud">
+          <div class="hud-card hud-score-card">
+            <div class="hud-label">SCORE 总分</div>
+            <div id="hud-score" class="hud-score-value">100</div>
+            <div class="hud-mini-stats">
+              <span class="mini-good">✓ <b id="hud-correct">0</b></span>
+              <span class="mini-bad">💩 <b id="hud-brown">0</b></span>
+            </div>
+          </div>
+
+          <div class="hud-target-banner" id="hud-target-banner">
+            <div class="target-balloon-badge" id="hud-target-swatch"></div>
+            <div class="target-text-group">
+              <div id="hud-target-en" class="target-en">POP THE PINK!</div>
+              <div id="hud-target-zh" class="target-zh">只捏粉色气球 (+10) · 避开棕色 (-10)</div>
+            </div>
+          </div>
+
+          <div class="hud-right-group">
+            <div class="hud-card hud-timer-card" id="hud-timer-card">
+              <div class="hud-label">TIME 剩余</div>
+              <div id="hud-timer" class="hud-timer-value">45s</div>
+              <div class="timer-bar-track">
+                <div id="hud-timer-bar" class="timer-bar-fill"></div>
+              </div>
+            </div>
+            <button id="btn-play-reset" class="icon-pill hud-reset-btn" title="结束并返回待机">↺</button>
+          </div>
+        </header>
+      </section>
+
+      <!-- =============== PHASE 5: RESULTS & TOP 10 =============== -->
+      <section id="overlay-results" class="overlay overlay-center hidden">
+        <div class="cute-card results-card">
+          <div class="results-top">
+            <div class="brand-badge">ROUND COMPLETE · 本局结算</div>
+            <div id="results-rank-badge" class="rank-badge hidden">🏆 进入现场 Top 10 · 第 1 名!</div>
+          </div>
+
+          <div class="results-grid">
+            <div class="results-summary">
+              <div class="final-score-label">最终得分</div>
+              <div id="results-score" class="final-score-num">100</div>
+
+              <div class="results-stats-row">
+                <div class="stat-pill stat-good">
+                  <span>正确命中</span>
+                  <strong id="results-correct">0</strong>
+                </div>
+                <div class="stat-pill stat-bad">
+                  <span>棕色失误</span>
+                  <strong id="results-brown">0</strong>
+                </div>
+                <div class="stat-pill stat-neutral">
+                  <span>其他捏爆</span>
+                  <strong id="results-other">0</strong>
+                </div>
+              </div>
+
+              <div class="result-name-edit">
+                <label for="input-result-name">上榜昵称</label>
+                <div class="name-edit-row">
+                  <input id="input-result-name" class="cute-input" type="text" maxlength="22" />
+                  <button id="btn-save-name" class="btn-soft btn-sm btn-nowrap">保存</button>
+                </div>
+              </div>
+
+              <div class="results-actions">
+                <button id="btn-play-again" class="btn-primary">🎈 再来一局</button>
+                <button id="btn-back-standby" class="btn-soft">
+                  返回待机 (<span id="results-auto-reset">15</span>s)
+                </button>
+              </div>
+            </div>
+
+            <div class="results-board-wrap">
+              <h3 class="board-title">🏆 现场 Top 10 排行榜</h3>
+              <div id="results-leaderboard-list" class="board-list"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================== MODAL: LEADERBOARD ================== -->
+      <section id="modal-leaderboard" class="overlay overlay-center modal-backdrop hidden">
+        <div class="cute-card modal-card">
+          <div class="modal-header">
+            <h2>🏆 现场 Top 10 排行榜</h2>
+            <button id="btn-close-leaderboard" class="icon-pill">✕</button>
+          </div>
+          <div id="modal-leaderboard-list" class="board-list board-list-tall"></div>
+          <div class="modal-footer">
+            <button id="btn-close-leaderboard-2" class="btn-primary">关闭</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== MODAL: SETTINGS ==================== -->
+      <section id="modal-settings" class="overlay overlay-center modal-backdrop hidden">
+        <div class="cute-card modal-card">
+          <div class="modal-header">
+            <h2>⚙️ 游戏与摄像头设置</h2>
+            <button id="btn-close-settings" class="icon-pill">✕</button>
+          </div>
+
+          <div class="settings-form">
+            <div class="setting-block">
+              <div class="setting-label-row">
+                <span>输入摄像头（电脑 / 手机 / 外接 USB）</span>
+                <button id="btn-refresh-cams" type="button" class="btn-link">刷新设备</button>
+              </div>
+              <select id="set-camera-select" class="cute-input cute-select setting-select-full">
+                <option value="facing:user">🤳 前置 / 电脑默认摄像头</option>
+                <option value="facing:environment">📷 手机后置摄像头</option>
+              </select>
+            </div>
+
+            <div class="setting-block">
+              <div class="setting-label-row">
+                <span>AI 手部识别模型</span>
+              </div>
+              <select id="set-hand-model" class="cute-input cute-select setting-select-full">
+                <option value="rtmpose">🧤 RTMPose-Hand5（戴手套更稳 · 推荐）</option>
+                <option value="mediapipe">⚡ MediaPipe HandLandmarker（轻量高速）</option>
+              </select>
+            </div>
+
+            <label class="setting-row">
+              <span>捏合灵敏度（越小越需捏紧）<b id="val-pinch-th">0.38</b></span>
+              <input id="set-pinch-th" type="range" min="0.24" max="0.50" step="0.02" value="0.38" />
+            </label>
+
+            <label class="setting-row">
+              <span>基础分（PRD 默认 100）</span>
+              <input id="set-base-score" class="cute-input input-narrow" type="number" min="0" max="500" step="10" value="100" />
+            </label>
+
+            <label class="setting-row">
+              <span>规则讲解时长（秒，默认 15s）</span>
+              <input id="set-rules-sec" class="cute-input input-narrow" type="number" min="3" max="30" step="1" value="15" />
+            </label>
+
+            <label class="setting-row">
+              <span>游戏时长（秒，默认 45s）</span>
+              <input id="set-game-sec" class="cute-input input-narrow" type="number" min="10" max="120" step="5" value="45" />
+            </label>
+
+            <label class="setting-check">
+              <input id="set-mirror" type="checkbox" checked />
+              <span>左右镜像翻转摄像头画面（前置/自拍推荐开启，后置自动关闭）</span>
+            </label>
+
+            <label class="setting-check">
+              <input id="set-flip-v" type="checkbox" />
+              <span>上下翻转画面（外接摄像头倒装时开启）</span>
+            </label>
+
+            <label class="setting-check">
+              <input id="set-speed-bonus" type="checkbox" />
+              <span>快球加分模式（开启后中速 +15、高速 +20；关闭则稳定 +10）</span>
+            </label>
+          </div>
+
+          <div class="modal-footer settings-footer">
+            <button id="btn-clear-board" class="btn-danger-soft">清空本地排行榜</button>
+            <button id="btn-save-settings" class="btn-primary">保存设置</button>
+          </div>
+        </div>
+      </section>
+    </div>
+
+  </body>
+</html>
