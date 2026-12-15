@@ -1,7 +1,7 @@
 import './styles.css';
 import { SoundEngine } from './audio';
 import { GameEngine } from './gameEngine';
-import { HandTracker, isMobileBrowser } from './handTracker';
+import { HandTracker } from './handTracker';
 import {
   clearLeaderboard,
   formatEntryTime,
@@ -22,14 +22,14 @@ import {
   type RoundStats,
 } from './types';
 
-const SETTINGS_STORAGE_KEY = 'cyber_origin_pop_settings_v4';
+const SETTINGS_STORAGE_KEY = 'cyber_origin_pop_settings_v5';
 
 function getPlatformDefaultSettings(): GameSettings {
-  // Mobile (iPhone Safari / Android): default to lightweight MediaPipe GPU (7.5MB, ~1.5s load, 30fps WebGL)
-  // Desktop (PC / Mac / RealSense): default to glove-resilient RTMPose-Hand5 dual-pass
+  // Default to ultra-low-latency MediaPipe GPU Hand+Pose Fusion on BOTH Desktop & Mobile!
+  // (Modeled on shadow-pong: ~10-18ms GPU inference at 30fps + Pose arm fusion keeps gloved hands locked!)
   return {
     ...DEFAULT_SETTINGS,
-    handModel: isMobileBrowser() ? 'mediapipe' : 'rtmpose',
+    handModel: 'mediapipe',
     cameraSelection: { ...DEFAULT_SETTINGS.cameraSelection },
   };
 }
@@ -819,6 +819,23 @@ window.addEventListener('orientationchange', () => {
   window.setTimeout(handleViewportResize, 120);
 });
 window.visualViewport?.addEventListener('resize', handleViewportResize);
+
+// iOS Safari resilience (modeled on shadow-pong): resume camera if WebKit paused it outside a tap or in background
+document.addEventListener('pointerdown', () => tracker.resumeVideoIfPaused(), true);
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) tracker.resumeVideoIfPaused();
+});
+
+// Expose lightweight telemetry handle for live latency / FPS verification
+(window as unknown as Record<string, unknown>).__popDebug = {
+  getTelemetry: () => ({
+    ...tracker.getTelemetry(),
+    status: tracker.getStatus(),
+    modelProgress: tracker.getModelProgress(),
+    phase: engine.getPhase(),
+    videoSize: `${videoEl.videoWidth}x${videoEl.videoHeight}`,
+  }),
+};
 
 // Boot
 updateMuteIcon();

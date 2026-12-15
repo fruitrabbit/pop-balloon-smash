@@ -232,6 +232,7 @@ export interface TrackedHand {
   lastSeenAt: number;
   pinchPulse: number; // 0..1 animation pulse on pinch
   isSimulated?: boolean;
+  source?: 'hand+pose' | 'hand' | 'pose' | 'rtmpose';
 }
 
 export type GamePhase = 'standby' | 'calibration' | 'countdown' | 'playing' | 'results';
@@ -272,7 +273,7 @@ export interface GameSettings {
   flipVertical: boolean;
   muted: boolean;
   speedBonus: boolean; // optional toggle; default false to strictly keep +10 stable per PRD Sec 9
-  handModel: HandModelMode; // 'rtmpose' (glove-resilient default) | 'mediapipe' (lightweight GPU)
+  handModel: HandModelMode; // 'mediapipe' (low-latency GPU Hand+Pose fusion default) | 'rtmpose' (CPU WASM fallback)
   cameraSelection: CameraSelection;
 }
 
@@ -287,7 +288,7 @@ export const DEFAULT_SETTINGS: GameSettings = {
   flipVertical: false,
   muted: false,
   speedBonus: false,
-  handModel: 'rtmpose',
+  handModel: 'mediapipe',
   cameraSelection: {
     mode: 'facing',
     facingMode: 'user',
@@ -320,6 +321,8 @@ export interface CameraStatus {
   message: string;
   delegate?: 'GPU' | 'CPU';
   fps?: number;
+  inferMs?: number;
+  trackSrc?: string;
   activeDeviceId?: string;
   activeLabel?: string;
   isRearCamera?: boolean;
