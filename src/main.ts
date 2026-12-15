@@ -749,3 +749,6 @@ updateMuteIcon();
 refreshStandbyBanner();
 showOnlyPhase('standby');
 engine.startLoop();
+
+// Warm up 2D hand-tracking model silently in background while on Standby
+window.setTimeout(() => tracker.preloadModel(), 800);

@@ -95,6 +95,8 @@ const HAND_PERSIST_MS = 140;
 
 export class HandTracker {
   private landmarker: HandLandmarker | null = null;
+  private landmarkerPromise: Promise<'GPU' | 'CPU'> | null = null;
+  private activeDelegate: 'GPU' | 'CPU' = 'GPU';
   private video: HTMLVideoElement;
   private stream: MediaStream | null = null;
   private initPromise: Promise<boolean> | null = null;
@@ -250,6 +252,83 @@ export class HandTracker {
     }
     this.video.srcObject = null;
     this.lastVideoTime = -1;
+  }
+
+  /**
+   * Silently preloads MediaPipe WASM + HandLandmarker model while on Standby
+   * so clicking "Start" connects almost instantaneously!
+   */
+  public preloadModel(): void {
+    void this.ensureLandmarker().catch(() => {});
+  }
+
+  private getModelSources(): Array<{ wasmPath: string; modelPath: string }> {
+    const baseUrl = new URL('./', window.location.href).href;
+    const localSrc = {
+      wasmPath: `${baseUrl}mediapipe/wasm`,
+      modelPath: `${baseUrl}mediapipe/hand_landmarker.task`,
+    };
+    const jsdelivrCdn = {
+      wasmPath: 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.34/wasm',
+      modelPath: 'https://cdn.jsdelivr.net/gh/fruitrabbit/pop-balloon-smash@gh-pages/mediapipe/hand_landmarker.task',
+    };
+    const fastlyCdn = {
+      wasmPath: 'https://fastly.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.34/wasm',
+      modelPath: 'https://fastly.jsdelivr.net/gh/fruitrabbit/pop-balloon-smash@gh-pages/mediapipe/hand_landmarker.task',
+    };
+
+    const host = window.location.hostname;
+    const isGitHubPages = host.endsWith('.github.io');
+    // GitHub Pages direct origin is slow for large WASM/model files in some regions (e.g., China),
+    // so use jsDelivr CDN first on github.io and fall back cleanly to same-origin local assets.
+    return isGitHubPages ? [jsdelivrCdn, fastlyCdn, localSrc] : [localSrc, jsdelivrCdn];
+  }
+
+  private async ensureLandmarker(): Promise<'GPU' | 'CPU'> {
+    if (this.landmarker) return this.activeDelegate;
+    if (this.landmarkerPromise) return this.landmarkerPromise;
+
+    this.landmarkerPromise = (async () => {
+      const sources = this.getModelSources();
+      let lastErr: unknown = null;
+
+      for (const src of sources) {
+        try {
+          const vision = await FilesetResolver.forVisionTasks(src.wasmPath);
+          try {
+            this.landmarker = await HandLandmarker.createFromOptions(vision, {
+              baseOptions: { modelAssetPath: src.modelPath, delegate: 'GPU' },
+              runningMode: 'VIDEO',
+              numHands: 2,
+              minHandDetectionConfidence: 0.55,
+              minHandPresenceConfidence: 0.55,
+              minTrackingConfidence: 0.55,
+            });
+            this.activeDelegate = 'GPU';
+            return 'GPU' as const;
+          } catch {
+            this.landmarker = await HandLandmarker.createFromOptions(vision, {
+              baseOptions: { modelAssetPath: src.modelPath, delegate: 'CPU' },
+              runningMode: 'VIDEO',
+              numHands: 2,
+              minHandDetectionConfidence: 0.55,
+              minHandPresenceConfidence: 0.55,
+              minTrackingConfidence: 0.55,
+            });
+            this.activeDelegate = 'CPU';
+            return 'CPU' as const;
+          }
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+      throw lastErr ?? new Error('Unable to load MediaPipe HandLandmarker');
+    })().catch((err) => {
+      this.landmarkerPromise = null;
+      throw err;
+    });
+
+    return this.landmarkerPromise;
   }
 
   /**
@@ -467,57 +546,12 @@ export class HandTracker {
         ? `${trackSettings.width}×${trackSettings.height}${fpsLabel}`
         : undefined;
 
-    // 2. Load MediaPipe HandLandmarker once from local bundled assets
+    // 2. Ensure MediaPipe HandLandmarker is loaded (reuses Standby background preload if already running!)
     if (!this.landmarker) {
-      this.setStatus({ state: 'loading', message: '正在加载 2D 手部骨架识别模型…' });
-      const baseUrl = new URL('./', window.location.href).href;
-      const wasmPath = `${baseUrl}mediapipe/wasm`;
-      const modelPath = `${baseUrl}mediapipe/hand_landmarker.task`;
-
-      let delegate: 'GPU' | 'CPU' = 'GPU';
-      try {
-        const vision = await FilesetResolver.forVisionTasks(wasmPath);
-        try {
-          this.landmarker = await HandLandmarker.createFromOptions(vision, {
-            baseOptions: { modelAssetPath: modelPath, delegate: 'GPU' },
-            runningMode: 'VIDEO',
-            numHands: 2,
-            minHandDetectionConfidence: 0.55,
-            minHandPresenceConfidence: 0.55,
-            minTrackingConfidence: 0.55,
-          });
-          delegate = 'GPU';
-        } catch {
-          this.landmarker = await HandLandmarker.createFromOptions(vision, {
-            baseOptions: { modelAssetPath: modelPath, delegate: 'CPU' },
-            runningMode: 'VIDEO',
-            numHands: 2,
-            minHandDetectionConfidence: 0.55,
-            minHandPresenceConfidence: 0.55,
-            minTrackingConfidence: 0.55,
-          });
-          delegate = 'CPU';
-        }
-
-        this.setStatus({
-          state: 'ready',
-          message: `${activeLabel} 已就绪 (${delegate}${resolution ? ` · ${resolution}` : ''})`,
-          delegate,
-          activeDeviceId,
-          activeLabel,
-          isRearCamera,
-          resolution,
-        });
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        this.setStatus({
-          state: 'error',
-          message: `手部识别模型加载失败：${msg}`,
-        });
-        return false;
-      }
-    } else {
-      const delegate = this.status.delegate ?? 'GPU';
+      this.setStatus({ state: 'loading', message: '正在加载 2D 手部骨架识别模型（首次约 5–15 秒，之后自动缓存）…' });
+    }
+    try {
+      const delegate = await this.ensureLandmarker();
       this.setStatus({
         state: 'ready',
         message: `${activeLabel} 已就绪 (${delegate}${resolution ? ` · ${resolution}` : ''})`,
@@ -527,6 +561,13 @@ export class HandTracker {
         isRearCamera,
         resolution,
       });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.setStatus({
+        state: 'error',
+        message: `手部识别模型加载失败：${msg}`,
+      });
+      return false;
     }
 
     return true;

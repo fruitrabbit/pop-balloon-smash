@@ -63,10 +63,7 @@ export class GameRenderer {
     // 1. Background: Live mirrored webcam feed OR cute pastel candy sky
     this.drawBackground(state);
 
-    // 2. Decorative cute bokeh sparkles in standby or mouse mode
-    if (!state.hasVideo || state.phase === 'standby') {
-      this.drawCuteCloudsAndBokeh(width, height, nowMs);
-    }
+    // (Cute pastel clouds, rainbow, stars, hearts & bokeh are layered directly in drawBackground)
 
     // 3. Shockwave rings behind bursts
     for (const ring of state.rings) {
@@ -127,7 +124,7 @@ export class GameRenderer {
 
   private drawBackground(state: RenderSceneState): void {
     const ctx = this.ctx;
-    const { width, height, video, hasVideo, mirrorCamera, flipVertical, phase } = state;
+    const { width, height, video, hasVideo, mirrorCamera, flipVertical, phase, nowMs } = state;
 
     if (hasVideo && video && video.readyState >= 2 && video.videoWidth > 0) {
       const cover = getVideoCoverRect(video.videoWidth, video.videoHeight, width, height);
@@ -147,55 +144,193 @@ export class GameRenderer {
       ctx.drawImage(video, dx, dy, cover.drawW, cover.drawH);
       ctx.restore();
 
-      // Soft pastel candy veil so balloons & HUD stay bright, cute, and high-contrast
-      const veilAlpha = phase === 'standby' ? 0.34 : 0.14;
+      // Layer 1: Dreamy kawaii cotton-candy pastel photo-booth veil over real camera
+      const veilAlpha = phase === 'standby' ? 0.46 : 0.30;
       const grad = ctx.createLinearGradient(0, 0, width, height);
-      grad.addColorStop(0, `rgba(255, 232, 245, ${veilAlpha})`);
-      grad.addColorStop(0.5, `rgba(240, 249, 255, ${veilAlpha * 0.65})`);
-      grad.addColorStop(1, `rgba(254, 243, 199, ${veilAlpha})`);
+      grad.addColorStop(0, `rgba(255, 206, 234, ${veilAlpha})`);
+      grad.addColorStop(0.5, `rgba(222, 244, 255, ${veilAlpha * 0.76})`);
+      grad.addColorStop(1, `rgba(255, 240, 192, ${veilAlpha})`);
       ctx.fillStyle = grad;
       ctx.fillRect(0, 0, width, height);
 
-      // Gentle cute pastel edge vignette
+      // Layer 2: Soft pastel pink-lavender edge vignette (frames the real video cutely!)
       const vig = ctx.createRadialGradient(
         width * 0.5,
-        height * 0.5,
-        Math.min(width, height) * 0.34,
+        height * 0.48,
+        Math.min(width, height) * 0.3,
         width * 0.5,
         height * 0.5,
-        Math.max(width, height) * 0.72
+        Math.max(width, height) * 0.74
       );
-      vig.addColorStop(0, 'rgba(255,255,255,0)');
-      vig.addColorStop(1, 'rgba(255, 182, 217, 0.24)');
+      vig.addColorStop(0, 'rgba(255, 255, 255, 0)');
+      vig.addColorStop(0.75, 'rgba(255, 210, 236, 0.14)');
+      vig.addColorStop(1, 'rgba(255, 168, 216, 0.38)');
       ctx.fillStyle = vig;
       ctx.fillRect(0, 0, width, height);
+
+      // Layer 3: Cute cartoon atmosphere overlay (fluffy clouds, pastel rainbow, twinkling stars & hearts!)
+      this.drawCuteCameraAtmosphere(width, height, nowMs, false);
     } else {
-      // Cute dreamy pastel candy sky (standby before camera or mouse mode)
+      // Cute dreamy pastel candy sky (standby before camera or touch/mouse mode)
       const sky = ctx.createLinearGradient(0, 0, width, height);
-      sky.addColorStop(0, '#FFE4F1');
-      sky.addColorStop(0.45, '#E0F2FE');
-      sky.addColorStop(1, '#FEF3C7');
+      sky.addColorStop(0, '#FFDDF0');
+      sky.addColorStop(0.45, '#DFF4FF');
+      sky.addColorStop(1, '#FFF3C4');
       ctx.fillStyle = sky;
       ctx.fillRect(0, 0, width, height);
+
+      this.drawCuteCameraAtmosphere(width, height, nowMs, true);
     }
   }
 
-  private drawCuteCloudsAndBokeh(width: number, height: number, nowMs: number): void {
+  /**
+   * Layers a dreamy kawaii candy-cloud atmosphere right on top of the real camera background
+   * (soft pastel rainbow arc, gently bobbing fluffy bottom clouds, pastel polka-bokeh,
+   * twinkling 4-point stars, and tiny floating hearts) while keeping the center playfield clear.
+   */
+  private drawCuteCameraAtmosphere(
+    width: number,
+    height: number,
+    nowMs: number,
+    strongerSky: boolean
+  ): void {
     const ctx = this.ctx;
-    const t = nowMs * 0.00035;
+    const t = nowMs * 0.001;
+    const alphaScale = strongerSky ? 1.0 : 0.72;
+
     ctx.save();
-    for (let i = 0; i < 8; i++) {
-      const cx = ((i * 211 + t * (28 + (i % 3) * 14)) % (width + 240)) - 120;
-      const cy = height * (0.14 + (i % 4) * 0.22) + Math.sin(t * 2.1 + i) * 16;
-      const r = 46 + (i % 3) * 28;
-      const grad = ctx.createRadialGradient(cx, cy, 4, cx, cy, r);
-      grad.addColorStop(0, 'rgba(255, 255, 255, 0.48)');
+
+    // 1. Subtle dreamy pastel rainbow arcs peeking from top-left & top-right corners
+    const rainbowColors = ['#FF8AB8', '#FDE047', '#6EE7B7', '#7DD3FC', '#C4B5FD'];
+    const baseR = Math.min(width, height) * 0.28;
+    ctx.save();
+    ctx.globalAlpha = 0.24 * alphaScale;
+    ctx.lineCap = 'round';
+    rainbowColors.forEach((col, idx) => {
+      ctx.strokeStyle = col;
+      ctx.lineWidth = Math.max(8, baseR * 0.065);
+      ctx.beginPath();
+      ctx.arc(width * 0.04, height * 0.06, baseR - idx * (baseR * 0.075), 0, Math.PI * 0.55);
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(width * 0.96, height * 0.06, baseR - idx * (baseR * 0.075), Math.PI * 0.45, Math.PI);
+      ctx.stroke();
+    });
+    ctx.restore();
+
+    // 2. Soft pastel floating bokeh bubbles
+    const bokehColors = [
+      'rgba(255, 255, 255, 0.42)',
+      'rgba(255, 182, 219, 0.32)',
+      'rgba(147, 224, 255, 0.30)',
+      'rgba(254, 240, 138, 0.32)',
+      'rgba(196, 181, 253, 0.28)',
+    ];
+    for (let i = 0; i < 12; i++) {
+      const speed = 12 + (i % 4) * 6;
+      const cx = ((i * 173 + t * speed) % (width + 180)) - 90;
+      const cy = height * (0.1 + ((i * 29) % 78) / 100) + Math.sin(t * 1.1 + i * 1.7) * 14;
+      const r = 24 + (i % 4) * 16;
+      const grad = ctx.createRadialGradient(cx, cy, 2, cx, cy, r);
+      grad.addColorStop(0, bokehColors[i % bokehColors.length]);
       grad.addColorStop(1, 'rgba(255, 255, 255, 0)');
+      ctx.save();
+      ctx.globalAlpha = alphaScale;
       ctx.fillStyle = grad;
       ctx.beginPath();
       ctx.arc(cx, cy, r, 0, Math.PI * 2);
       ctx.fill();
+      ctx.restore();
     }
+
+    // 3. Cute twinkling 4-point stars & tiny pastel hearts around the outer border
+    const decoSpots: Array<{ nx: number; ny: number; kind: 'star' | 'heart'; color: string; size: number }> = [
+      { nx: 0.07, ny: 0.24, kind: 'star', color: '#FFFFFF', size: 11 },
+      { nx: 0.13, ny: 0.38, kind: 'heart', color: '#FF8AB8', size: 9 },
+      { nx: 0.06, ny: 0.64, kind: 'star', color: '#FDE047', size: 10 },
+      { nx: 0.14, ny: 0.79, kind: 'heart', color: '#FF9EC7', size: 10 },
+      { nx: 0.93, ny: 0.26, kind: 'star', color: '#FFFFFF', size: 11 },
+      { nx: 0.87, ny: 0.42, kind: 'heart', color: '#7DD3FC', size: 9 },
+      { nx: 0.94, ny: 0.66, kind: 'star', color: '#FDE047', size: 10 },
+      { nx: 0.86, ny: 0.81, kind: 'heart', color: '#C4B5FD', size: 10 },
+      { nx: 0.28, ny: 0.13, kind: 'star', color: '#FFFFFF', size: 9 },
+      { nx: 0.72, ny: 0.14, kind: 'star', color: '#FDE047', size: 9 },
+    ];
+
+    decoSpots.forEach((d, idx) => {
+      const twinkle = 0.45 + 0.55 * Math.sin(t * 2.6 + idx * 1.3);
+      const bobY = Math.sin(t * 1.5 + idx) * 5;
+      const sx = width * d.nx;
+      const sy = height * d.ny + bobY;
+      ctx.save();
+      ctx.translate(sx, sy);
+      ctx.globalAlpha = (0.35 + twinkle * 0.5) * alphaScale;
+      ctx.scale(0.8 + twinkle * 0.35, 0.8 + twinkle * 0.35);
+      ctx.fillStyle = d.color;
+      if (d.kind === 'star') {
+        const r = d.size;
+        ctx.beginPath();
+        for (let k = 0; k < 4; k++) {
+          const a = (k * Math.PI) / 2;
+          ctx.lineTo(Math.cos(a) * r, Math.sin(a) * r);
+          ctx.lineTo(Math.cos(a + Math.PI / 4) * r * 0.32, Math.sin(a + Math.PI / 4) * r * 0.32);
+        }
+        ctx.closePath();
+        ctx.fill();
+      } else {
+        const s = d.size * 0.85;
+        ctx.beginPath();
+        ctx.moveTo(0, s * 0.45);
+        ctx.bezierCurveTo(-s * 1.25, -s * 0.45, -s * 0.7, -s * 1.35, 0, -s * 0.45);
+        ctx.bezierCurveTo(s * 0.7, -s * 1.35, s * 1.25, -s * 0.45, 0, s * 0.45);
+        ctx.fill();
+      }
+      ctx.restore();
+    });
+
+    // 4. Pillowy fluffy cartoon clouds gently bobbing along the bottom edge!
+    const cloudCount = Math.max(5, Math.ceil(width / 170) + 2);
+    const stepX = width / (cloudCount - 1);
+    const baseCloudY = height + 8;
+
+    // Soft pastel pink shadow puffs behind white clouds
+    ctx.save();
+    ctx.globalAlpha = 0.34 * alphaScale;
+    ctx.fillStyle = '#FFC8E3';
+    ctx.beginPath();
+    for (let i = 0; i < cloudCount; i++) {
+      const cx = i * stepX + Math.sin(t * 0.7 + i) * 10;
+      const r = 46 + (i % 3) * 16;
+      const cy = baseCloudY - r * 0.48 + Math.sin(t * 1.2 + i * 1.4) * 5;
+      ctx.moveTo(cx + r, cy);
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+    }
+    ctx.fill();
+
+    // Fluffy creamy-white front cloud puffs
+    ctx.globalAlpha = 0.76 * alphaScale;
+    ctx.fillStyle = '#FFFFFF';
+    ctx.beginPath();
+    for (let i = 0; i < cloudCount; i++) {
+      const cx = i * stepX + stepX * 0.35 + Math.cos(t * 0.6 + i) * 8;
+      const r = 38 + ((i + 1) % 3) * 15;
+      const cy = baseCloudY - r * 0.36 + Math.cos(t * 1.1 + i * 1.6) * 4;
+      ctx.moveTo(cx + r, cy);
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+    }
+    ctx.fill();
+    ctx.restore();
+
+    // 5. Delicate pastel inner sticker frame border around the whole stage
+    ctx.save();
+    ctx.globalAlpha = 0.42 * alphaScale;
+    ctx.strokeStyle = '#FFFFFF';
+    ctx.lineWidth = 8;
+    this.roundRect(ctx, 8, 8, width - 16, height - 16, 26);
+    ctx.stroke();
+    ctx.restore();
+
     ctx.restore();
   }
 
