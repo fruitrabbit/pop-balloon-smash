@@ -1,7 +1,7 @@
 import './styles.css';
 import { SoundEngine } from './audio';
 import { GameEngine } from './gameEngine';
-import { HandTracker } from './handTracker';
+import { HandTracker, isMobileBrowser } from './handTracker';
 import {
   clearLeaderboard,
   formatEntryTime,
@@ -22,23 +22,34 @@ import {
   type RoundStats,
 } from './types';
 
-const SETTINGS_STORAGE_KEY = 'cyber_origin_pop_settings_v3';
+const SETTINGS_STORAGE_KEY = 'cyber_origin_pop_settings_v4';
+
+function getPlatformDefaultSettings(): GameSettings {
+  // Mobile (iPhone Safari / Android): default to lightweight MediaPipe GPU (7.5MB, ~1.5s load, 30fps WebGL)
+  // Desktop (PC / Mac / RealSense): default to glove-resilient RTMPose-Hand5 dual-pass
+  return {
+    ...DEFAULT_SETTINGS,
+    handModel: isMobileBrowser() ? 'mediapipe' : 'rtmpose',
+    cameraSelection: { ...DEFAULT_SETTINGS.cameraSelection },
+  };
+}
 
 function loadSettings(): GameSettings {
+  const defaults = getPlatformDefaultSettings();
   try {
     const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
-    if (!raw) return { ...DEFAULT_SETTINGS, cameraSelection: { ...DEFAULT_SETTINGS.cameraSelection } };
+    if (!raw) return defaults;
     const parsed = JSON.parse(raw);
     return {
-      ...DEFAULT_SETTINGS,
+      ...defaults,
       ...parsed,
       cameraSelection: {
-        ...DEFAULT_SETTINGS.cameraSelection,
+        ...defaults.cameraSelection,
         ...(parsed.cameraSelection || {}),
       },
     };
   } catch {
-    return { ...DEFAULT_SETTINGS, cameraSelection: { ...DEFAULT_SETTINGS.cameraSelection } };
+    return defaults;
   }
 }
 
@@ -539,6 +550,7 @@ btnQuickFlipV.addEventListener('click', toggleVerticalFlip);
 // Button handlers
 async function launchRoundWithCamera(): Promise<void> {
   sound.unlock();
+  tracker.primeVideoForIOS();
   tracker.disableMouseFallback();
   engine.startCalibration();
   const ok = await tracker.start(settings.cameraSelection);

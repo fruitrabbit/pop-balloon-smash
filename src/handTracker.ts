@@ -43,7 +43,7 @@ export function getVideoCoverRect(
   return { drawX, drawY, drawW, drawH };
 }
 
-function isMobileBrowser(): boolean {
+export function isMobileBrowser(): boolean {
   if (typeof navigator === 'undefined') return false;
   const ua = navigator.userAgent || '';
   if (/Android|iPhone|iPad|iPod|Mobile|MicroMessenger|WeChat/i.test(ua)) return true;
@@ -130,6 +130,12 @@ export class HandTracker {
   private stream: MediaStream | null = null;
   private initPromise: Promise<boolean> | null = null;
   private lastVideoTime = -1;
+  private lastDetectTs = 0;
+  private lastPlayRetryMs = 0;
+  private mpDetectFailCount = 0;
+  private mpCpuFallbackStarted = false;
+  private mpModelBytesPromise: Promise<Uint8Array> | null = null;
+  private mpProgressPct = 0;
   private slots: HandSlot[] = [createHandSlot('hand-0'), createHandSlot('hand-1')];
   private status: CameraStatus = { state: 'idle', message: '等待启动摄像头' };
   private statusListeners: Array<(status: CameraStatus) => void> = [];
@@ -172,6 +178,25 @@ export class HandTracker {
 
   public getVideo(): HTMLVideoElement {
     return this.video;
+  }
+
+  public hasLiveStream(): boolean {
+    return Boolean(this.stream && this.stream.active);
+  }
+
+  /**
+   * Synchronously prepares the <video> element inside the user's tap gesture on iOS Safari
+   * before any async getUserMedia call runs.
+   */
+  public primeVideoForIOS(): void {
+    this.video.setAttribute('playsinline', 'true');
+    this.video.setAttribute('webkit-playsinline', 'true');
+    this.video.setAttribute('muted', 'true');
+    this.video.setAttribute('autoplay', 'true');
+    this.video.playsInline = true;
+    this.video.muted = true;
+    this.video.defaultMuted = true;
+    this.video.autoplay = true;
   }
 
   public getStatus(): CameraStatus {
@@ -308,15 +333,18 @@ export class HandTracker {
   public preloadModel(): void {
     if (this.requestedModel === 'rtmpose') {
       if (isMobileBrowser()) {
-        // Mobile: prefetch weights into Cache API in background without compiling WASM yet
         void this.rtmEngine.prefetchWeights().catch(() => {});
       } else {
         void this.rtmEngine.init().catch(() => {
           void this.ensureMediaPipeLandmarker().catch(() => {});
         });
       }
-    } else if (!isMobileBrowser()) {
-      void this.ensureMediaPipeLandmarker().catch(() => {});
+    } else {
+      // MediaPipe: prefetch 7.5MB model binary into Cache API immediately on BOTH mobile & desktop!
+      void this.prefetchMediaPipeModel().catch(() => {});
+      if (!isMobileBrowser()) {
+        void this.ensureMediaPipeLandmarker().catch(() => {});
+      }
     }
   }
 
@@ -337,31 +365,153 @@ export class HandTracker {
       wasmPath: `${baseUrl}mediapipe/wasm`,
       modelPath: `${baseUrl}mediapipe/hand_landmarker.task`,
     };
-    const jsdelivrCdn = {
-      wasmPath: 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.34/wasm',
-      modelPath: 'https://cdn.jsdelivr.net/gh/fruitrabbit/pop-balloon-smash@gh-pages/mediapipe/hand_landmarker.task',
-    };
     const fastlyCdn = {
       wasmPath: 'https://fastly.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.34/wasm',
       modelPath: 'https://fastly.jsdelivr.net/gh/fruitrabbit/pop-balloon-smash@gh-pages/mediapipe/hand_landmarker.task',
     };
+    const jsdelivrCdn = {
+      wasmPath: 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.34/wasm',
+      modelPath: 'https://cdn.jsdelivr.net/gh/fruitrabbit/pop-balloon-smash@gh-pages/mediapipe/hand_landmarker.task',
+    };
 
-    const isGitHubPages = window.location.hostname.endsWith('.github.io');
-    return isGitHubPages ? [jsdelivrCdn, fastlyCdn, localSrc] : [localSrc, jsdelivrCdn];
+    // Same-origin FIRST: zero CORS / ITP issues and reuses existing HTTP/2 connection on iPhone Safari!
+    return [localSrc, fastlyCdn, jsdelivrCdn];
   }
 
-  private async ensureMediaPipeLandmarker(): Promise<'GPU' | 'CPU'> {
-    if (this.landmarker) return this.activeDelegate;
-    if (this.landmarkerPromise) return this.landmarkerPromise;
+  /**
+   * Downloads MediaPipe hand_landmarker.task (7.5 MB) with persistent Cache API storage,
+   * strict AbortController timeouts, and live percentage progress for mobile & desktop.
+   */
+  private prefetchMediaPipeModel(onProgress?: (pct: number) => void): Promise<Uint8Array> {
+    if (this.mpModelBytesPromise) {
+      if (onProgress && this.mpProgressPct > 0) onProgress(this.mpProgressPct);
+      return this.mpModelBytesPromise;
+    }
 
-    this.landmarkerPromise = (async () => {
+    const sources = this.getMediaPipeSources().map((s) => s.modelPath);
+    const cacheName = 'pop-balloon-mp-models-v1';
+    const cacheKey = '/cache/hand_landmarker_v1.task';
+    const expectedBytes = 7_820_000;
+
+    this.mpModelBytesPromise = (async () => {
+      let cache: Cache | null = null;
+      try {
+        if (typeof caches !== 'undefined') {
+          cache = await caches.open(cacheName);
+          const cached = await cache.match(cacheKey);
+          if (cached && cached.ok) {
+            const buf = new Uint8Array(await cached.arrayBuffer());
+            if (buf.byteLength > 500_000) {
+              this.mpProgressPct = 95;
+              onProgress?.(95);
+              return buf;
+            }
+          }
+        }
+      } catch {
+        cache = null;
+      }
+
+      let lastErr: unknown = null;
+      for (const url of sources) {
+        const isSameOrigin = url.startsWith(window.location.origin);
+        const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        let timeoutId = window.setTimeout(() => controller?.abort(), isSameOrigin ? 20000 : 8000);
+        const bumpWatchdog = () => {
+          window.clearTimeout(timeoutId);
+          timeoutId = window.setTimeout(() => controller?.abort(), 12000);
+        };
+        try {
+          const resp = await fetch(url, {
+            mode: isSameOrigin ? 'same-origin' : 'cors',
+            signal: controller?.signal,
+          });
+          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+          bumpWatchdog();
+          const contentLen = Number(resp.headers.get('content-length') || 0);
+          const total = contentLen > 0 ? contentLen : expectedBytes;
+
+          let bytes: Uint8Array;
+          if (resp.body && typeof resp.body.getReader === 'function') {
+            const reader = resp.body.getReader();
+            const chunks: Uint8Array[] = [];
+            let loaded = 0;
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              bumpWatchdog();
+              if (value) {
+                chunks.push(value);
+                loaded += value.byteLength;
+                const pct = Math.min(92, Math.round((loaded / Math.max(total, loaded)) * 92));
+                if (pct !== this.mpProgressPct) {
+                  this.mpProgressPct = pct;
+                  onProgress?.(pct);
+                }
+              }
+            }
+            bytes = new Uint8Array(loaded);
+            let offset = 0;
+            for (const c of chunks) {
+              bytes.set(c, offset);
+              offset += c.byteLength;
+            }
+          } else {
+            bytes = new Uint8Array(await resp.arrayBuffer());
+            this.mpProgressPct = 92;
+            onProgress?.(92);
+          }
+          window.clearTimeout(timeoutId);
+
+          if (bytes.byteLength < 500_000) throw new Error('Truncated MediaPipe model');
+
+          if (cache) {
+            try {
+              const copy = new Uint8Array(bytes.byteLength);
+              copy.set(bytes);
+              await cache.put(
+                cacheKey,
+                new Response(copy.buffer, { headers: { 'Content-Type': 'application/octet-stream' } })
+              );
+            } catch {
+              // ignore quota errors
+            }
+          }
+          return bytes;
+        } catch (err) {
+          window.clearTimeout(timeoutId);
+          lastErr = err;
+        }
+      }
+      throw lastErr ?? new Error('Unable to download MediaPipe model');
+    })().catch((err) => {
+      this.mpModelBytesPromise = null;
+      throw err;
+    });
+
+    return this.mpModelBytesPromise;
+  }
+
+  private async ensureMediaPipeLandmarker(forceCpu = false): Promise<'GPU' | 'CPU'> {
+    if (this.landmarker && !forceCpu) return this.activeDelegate;
+    if (this.landmarkerPromise && !forceCpu) return this.landmarkerPromise;
+
+    const promise = (async () => {
+      const modelBytes = await this.prefetchMediaPipeModel((pct) => {
+        if (this.status.state === 'loading') {
+          this.setStatus({
+            state: 'loading',
+            message: `📷 摄像头已开启 · 正在加载手部识别模型 ${pct}%…`,
+          });
+        }
+      });
+
       const sources = this.getMediaPipeSources();
       let lastErr: unknown = null;
 
       for (const src of sources) {
         try {
           const vision = await FilesetResolver.forVisionTasks(src.wasmPath);
-          // Glove-friendly lowered confidence thresholds (0.26 vs old 0.55)
           const opts = {
             runningMode: 'VIDEO' as const,
             numHands: 2,
@@ -369,20 +519,23 @@ export class HandTracker {
             minHandPresenceConfidence: 0.26,
             minTrackingConfidence: 0.24,
           };
-          try {
-            this.landmarker = await HandLandmarker.createFromOptions(vision, {
-              baseOptions: { modelAssetPath: src.modelPath, delegate: 'GPU' },
-              ...opts,
-            });
-            this.activeDelegate = 'GPU';
-            return 'GPU' as const;
-          } catch {
-            this.landmarker = await HandLandmarker.createFromOptions(vision, {
-              baseOptions: { modelAssetPath: src.modelPath, delegate: 'CPU' },
-              ...opts,
-            });
-            this.activeDelegate = 'CPU';
-            return 'CPU' as const;
+
+          const delegates: Array<'GPU' | 'CPU'> = forceCpu ? ['CPU'] : ['GPU', 'CPU'];
+          for (const delegate of delegates) {
+            try {
+              // Pass a fresh copy of modelBytes since MediaPipe transfers/detaches the ArrayBuffer!
+              const bufCopy = new Uint8Array(modelBytes.byteLength);
+              bufCopy.set(modelBytes);
+              this.landmarker = await HandLandmarker.createFromOptions(vision, {
+                baseOptions: { modelAssetBuffer: bufCopy, delegate },
+                ...opts,
+              });
+              this.activeDelegate = delegate;
+              this.mpDetectFailCount = 0;
+              return delegate;
+            } catch (delErr) {
+              lastErr = delErr;
+            }
           }
         } catch (err) {
           lastErr = err;
@@ -394,7 +547,8 @@ export class HandTracker {
       throw err;
     });
 
-    return this.landmarkerPromise;
+    this.landmarkerPromise = promise;
+    return promise;
   }
 
   private async ensureSelectedModelReady(): Promise<{ engineLabel: string; delegate: 'GPU' | 'CPU' }> {
@@ -441,7 +595,10 @@ export class HandTracker {
       if (!this.landmarker) {
         this.setStatus({
           state: 'loading',
-          message: '正在加载 MediaPipe 2D 手部识别模型…',
+          message:
+            this.mpProgressPct > 0
+              ? `📷 摄像头已开启 · 正在加载手部识别模型 ${this.mpProgressPct}%…`
+              : '📷 摄像头已开启 · 正在加载手部识别模型…',
         });
       }
       const delegate = await this.ensureMediaPipeLandmarker();
@@ -542,24 +699,16 @@ export class HandTracker {
     const candidates: MediaStreamConstraints[] = [];
 
     if (mobile) {
-      // Mobile-first constraints: NEVER pass inverted portrait 720x1280 or strict frameRate.min
-      // which cause OverconstrainedError / black frames / double prompts on iOS Safari & Android Chrome!
+      // Mobile-first constraints: omit forced landscape width/height so iPhone Safari & Android
+      // deliver native portrait orientation video automatically without OverconstrainedError!
       if (sel.mode === 'device' && sel.deviceId) {
         candidates.push({
-          video: {
-            deviceId: { ideal: sel.deviceId },
-            width: { ideal: 640 },
-            height: { ideal: 480 },
-          },
+          video: { deviceId: { ideal: sel.deviceId } },
           audio: false,
         });
       }
       candidates.push({
-        video: {
-          facingMode: { ideal: sel.facingMode },
-          width: { ideal: 640 },
-          height: { ideal: 480 },
-        },
+        video: { facingMode: { ideal: sel.facingMode } },
         audio: false,
       });
       candidates.push({
@@ -709,6 +858,10 @@ export class HandTracker {
       try {
         this.stream = await this.openCameraStream(initialSel);
         await this.attachStreamToVideo(this.stream);
+        this.setStatus({
+          state: 'loading',
+          message: '📷 摄像头已开启！正在准备 2D 手部识别…',
+        });
       } catch (err) {
         this.stopStream();
         this.setStatus({
@@ -845,35 +998,52 @@ export class HandTracker {
   }
 
   private async attachStreamToVideo(stream: MediaStream): Promise<void> {
-    this.video.setAttribute('playsinline', 'true');
-    this.video.setAttribute('webkit-playsinline', 'true');
-    this.video.setAttribute('muted', 'true');
-    this.video.setAttribute('autoplay', 'true');
-    this.video.playsInline = true;
-    this.video.muted = true;
-    this.video.defaultMuted = true;
-    this.video.autoplay = true;
+    this.primeVideoForIOS();
     this.video.srcObject = stream;
 
-    // Wait for loadedmetadata (critical on iOS Safari before calling play())
-    if (this.video.readyState < 1) {
+    const tryPlay = () => {
+      try {
+        const p = this.video.play();
+        if (p && typeof p.catch === 'function') {
+          p.catch(() => {});
+        }
+      } catch {
+        // ignore
+      }
+    };
+
+    // Call play() IMMEDIATELY (keeps iOS Safari user-gesture privilege) AND retry on metadata/canplay!
+    tryPlay();
+
+    if (this.video.readyState < 1 || this.video.videoWidth === 0) {
       await new Promise<void>((resolve) => {
-        const timer = window.setTimeout(resolve, 2000);
-        const onMeta = () => {
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
           window.clearTimeout(timer);
+          this.video.removeEventListener('loadedmetadata', onReady);
+          this.video.removeEventListener('canplay', onReady);
           resolve();
         };
-        this.video.addEventListener('loadedmetadata', onMeta, { once: true });
+        const onReady = () => {
+          tryPlay();
+          if (this.video.videoWidth > 0) done();
+        };
+        const timer = window.setTimeout(done, 2200);
+        this.video.addEventListener('loadedmetadata', onReady);
+        this.video.addEventListener('canplay', onReady);
       });
     }
 
     try {
       await this.video.play();
     } catch {
-      // Some mobile browsers auto-start muted playsinline streams even if play() throws AbortError
+      // Some iOS WebKit builds auto-start muted playsinline streams even if play() rejects with AbortError
     }
 
     for (let i = 0; i < 40; i++) {
+      if (this.video.paused) tryPlay();
       if (this.video.readyState >= 2 && this.video.videoWidth > 0) break;
       await new Promise((r) => setTimeout(r, 50));
     }
@@ -983,7 +1153,17 @@ export class HandTracker {
       return this.updateMouseHand(nowMs);
     }
 
-    if (!this.stream || this.video.readyState < 2) {
+    if (!this.stream || !this.stream.active) {
+      return [];
+    }
+
+    // Self-healing playback watchdog for iOS Safari (if WebKit ever paused the stream)
+    if (this.video.paused && nowMs - this.lastPlayRetryMs > 600) {
+      this.lastPlayRetryMs = nowMs;
+      this.video.play().catch(() => {});
+    }
+
+    if (this.video.readyState < 2) {
       return [];
     }
 
@@ -1016,11 +1196,25 @@ export class HandTracker {
     } else if (this.landmarker) {
       if (this.video.currentTime !== this.lastVideoTime) {
         this.lastVideoTime = this.video.currentTime;
-        const result = this.landmarker.detectForVideo(this.video, nowMs);
-        rawDets = (result.landmarks || []).slice(0, 2).map((lms, idx) => ({
-          lms,
-          score: result.handedness?.[idx]?.[0]?.score ?? 0.9,
-        }));
+        const monotonicTs = Math.max(this.lastDetectTs + 1, Math.round(nowMs));
+        this.lastDetectTs = monotonicTs;
+        try {
+          const result = this.landmarker.detectForVideo(this.video, monotonicTs);
+          this.mpDetectFailCount = 0;
+          rawDets = (result.landmarks || []).slice(0, 2).map((lms, idx) => ({
+            lms,
+            score: result.handedness?.[idx]?.[0]?.score ?? 0.9,
+          }));
+        } catch {
+          this.mpDetectFailCount++;
+          // On iOS Safari WebGL hiccup, seamlessly degrade GPU -> CPU delegate without freezing the game!
+          if (this.mpDetectFailCount >= 3 && this.activeDelegate === 'GPU' && !this.mpCpuFallbackStarted) {
+            this.mpCpuFallbackStarted = true;
+            this.landmarker = null;
+            this.landmarkerPromise = null;
+            void this.ensureMediaPipeLandmarker(true).catch(() => {});
+          }
+        }
       }
     }
 

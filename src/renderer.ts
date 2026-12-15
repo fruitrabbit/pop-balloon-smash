@@ -40,17 +40,66 @@ export interface RenderSceneState {
 
 export class GameRenderer {
   private ctx: CanvasRenderingContext2D;
+  private lastVideoLayoutKey = '';
 
   constructor(canvas: HTMLCanvasElement) {
-    const ctx = canvas.getContext('2d', { alpha: false });
+    const ctx = canvas.getContext('2d', { alpha: true });
     if (!ctx) throw new Error('Canvas 2D context unavailable');
     this.ctx = ctx;
+  }
+
+  /**
+   * Positions the real hardware-composited <video> element at the exact getVideoCoverRect()
+   * coordinates behind the transparent <canvas>. This guarantees instant 60fps live camera
+   * display on iPhone Safari (AVFoundation) with zero WebKit canvas-video-copy black frames,
+   * while keeping 2D hand landmarks 1:1 aligned.
+   */
+  private syncVideoElement(
+    video: HTMLVideoElement | null,
+    visible: boolean,
+    rect: { drawX: number; drawY: number; drawW: number; drawH: number } | null,
+    frameRadius: number,
+    mirrorCamera: boolean,
+    flipVertical: boolean
+  ): void {
+    if (!video) return;
+    if (!visible || !rect) {
+      if (this.lastVideoLayoutKey !== 'hidden') {
+        this.lastVideoLayoutKey = 'hidden';
+        // Never use visibility:hidden or display:none so iOS Safari WebKit never suspends decoding!
+        video.style.opacity = '0.001';
+        video.style.left = '0px';
+        video.style.top = '0px';
+        video.style.width = '16px';
+        video.style.height = '16px';
+        video.style.borderRadius = '0px';
+        video.style.boxShadow = 'none';
+        video.style.transform = 'none';
+      }
+      return;
+    }
+
+    const sx = mirrorCamera ? -1 : 1;
+    const sy = flipVertical ? -1 : 1;
+    const key = `${Math.round(rect.drawX)},${Math.round(rect.drawY)},${Math.round(rect.drawW)},${Math.round(rect.drawH)},${Math.round(frameRadius)},${sx},${sy}`;
+    if (this.lastVideoLayoutKey === key) return;
+    this.lastVideoLayoutKey = key;
+
+    video.style.left = `${rect.drawX.toFixed(1)}px`;
+    video.style.top = `${rect.drawY.toFixed(1)}px`;
+    video.style.width = `${rect.drawW.toFixed(1)}px`;
+    video.style.height = `${rect.drawH.toFixed(1)}px`;
+    video.style.borderRadius = `${frameRadius.toFixed(1)}px`;
+    video.style.boxShadow = '0 0 0 4px rgba(255, 255, 255, 0.94), 0 14px 32px rgba(255, 110, 178, 0.24)';
+    video.style.transform = `scale(${sx}, ${sy}) translateZ(0)`;
+    video.style.opacity = '1';
   }
 
   public render(state: RenderSceneState): void {
     const ctx = this.ctx;
     const { width, height, nowMs } = state;
 
+    ctx.clearRect(0, 0, width, height);
     ctx.save();
 
     // Subtle screen micro-shake on brown balloon splat
@@ -126,57 +175,26 @@ export class GameRenderer {
     const ctx = this.ctx;
     const { width, height, video, hasVideo, mirrorCamera, flipVertical, phase, nowMs } = state;
 
-    // Always paint dreamy pastel candy sky underneath so uncropped camera margins look adorable!
-    const sky = ctx.createLinearGradient(0, 0, width, height);
-    sky.addColorStop(0, '#FFDDF0');
-    sky.addColorStop(0.48, '#DFF4FF');
-    sky.addColorStop(1, '#FFF3C4');
-    ctx.fillStyle = sky;
-    ctx.fillRect(0, 0, width, height);
-
-    if (hasVideo && video && video.readyState >= 2 && video.videoWidth > 0) {
-      const rect = getVideoCoverRect(video.videoWidth, video.videoHeight, width, height);
+    if (hasVideo && video) {
+      // Fallback aspect ratio only for the brief ~50ms before iOS Safari reports exact videoWidth/videoHeight
+      const vw = video.videoWidth > 0 ? video.videoWidth : width < height ? 480 : 640;
+      const vh = video.videoHeight > 0 ? video.videoHeight : width < height ? 640 : 480;
+      const rect = getVideoCoverRect(vw, vh, width, height);
       const frameRadius = Math.min(26, Math.min(rect.drawW, rect.drawH) * 0.05);
 
-      // Soft pastel drop shadow behind the uncropped camera stage window
-      ctx.save();
-      ctx.shadowColor = 'rgba(255, 110, 178, 0.24)';
-      ctx.shadowBlur = 24;
-      ctx.fillStyle = '#FFFFFF';
-      this.roundRect(ctx, rect.drawX - 4, rect.drawY - 4, rect.drawW + 8, rect.drawH + 8, frameRadius + 4);
-      ctx.fill();
-      ctx.restore();
+      // Show native hardware-composited <video> directly behind this transparent canvas!
+      this.syncVideoElement(video, true, rect, frameRadius, mirrorCamera, flipVertical);
 
-      // Clipped uncropped live RGB camera feed (100% natural FOV, zero zoom/cropping!)
+      // Cute crisp white sticker frame around the live camera feed
       ctx.save();
-      this.roundRect(ctx, rect.drawX, rect.drawY, rect.drawW, rect.drawH, frameRadius);
-      ctx.clip();
-
-      let dx = rect.drawX;
-      let dy = rect.drawY;
-      if (mirrorCamera) {
-        ctx.translate(width, 0);
-        ctx.scale(-1, 1);
-        dx = width - rect.drawX - rect.drawW;
-      }
-      if (flipVertical) {
-        ctx.translate(0, height);
-        ctx.scale(1, -1);
-        dy = height - rect.drawY - rect.drawH;
-      }
-      ctx.drawImage(video, dx, dy, rect.drawW, rect.drawH);
-      ctx.restore();
-
-      // Cute crisp white sticker frame around the camera feed
-      ctx.save();
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)';
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.94)';
       ctx.lineWidth = 5;
       this.roundRect(ctx, rect.drawX, rect.drawY, rect.drawW, rect.drawH, frameRadius);
       ctx.stroke();
       ctx.restore();
 
       // Layer 1: Dreamy kawaii cotton-candy pastel photo-booth veil over real camera
-      const veilAlpha = phase === 'standby' ? 0.42 : 0.24;
+      const veilAlpha = phase === 'standby' ? 0.38 : 0.18;
       const grad = ctx.createLinearGradient(0, 0, width, height);
       grad.addColorStop(0, `rgba(255, 206, 234, ${veilAlpha})`);
       grad.addColorStop(0.5, `rgba(222, 244, 255, ${veilAlpha * 0.72})`);
@@ -195,13 +213,22 @@ export class GameRenderer {
       );
       vig.addColorStop(0, 'rgba(255, 255, 255, 0)');
       vig.addColorStop(0.75, 'rgba(255, 210, 236, 0.14)');
-      vig.addColorStop(1, 'rgba(255, 168, 216, 0.38)');
+      vig.addColorStop(1, 'rgba(255, 168, 216, 0.34)');
       ctx.fillStyle = vig;
       ctx.fillRect(0, 0, width, height);
 
       // Layer 3: Cute cartoon atmosphere overlay (fluffy clouds, pastel rainbow, twinkling stars & hearts!)
       this.drawCuteCameraAtmosphere(width, height, nowMs, false);
     } else {
+      this.syncVideoElement(video, false, null, 0, mirrorCamera, flipVertical);
+
+      // Full dreamy pastel candy sky when in Standby or Touch/Mouse mode
+      const sky = ctx.createLinearGradient(0, 0, width, height);
+      sky.addColorStop(0, '#FFDDF0');
+      sky.addColorStop(0.48, '#DFF4FF');
+      sky.addColorStop(1, '#FFF3C4');
+      ctx.fillStyle = sky;
+      ctx.fillRect(0, 0, width, height);
       this.drawCuteCameraAtmosphere(width, height, nowMs, true);
     }
   }
@@ -1410,7 +1437,7 @@ export class GameRenderer {
     const pw = Math.min(width - 28, tw + 30);
     const ph = 38;
     const x = width * 0.5 - pw * 0.5;
-    const y = height - 74 + bob;
+    const y = (width < 720 ? height - 108 : height - 74) + bob;
 
     ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
     ctx.strokeStyle = '#FF6FA5';

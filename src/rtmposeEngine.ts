@@ -90,10 +90,24 @@ async function fetchBinaryWithCache(
   }
 
   let lastErr: unknown = null;
-  for (const url of urls) {
+  for (let uIdx = 0; uIdx < urls.length; uIdx++) {
+    const url = urls[uIdx];
+    const isSameOrigin = url.startsWith(window.location.origin);
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    // Strict connect/idle timeout so stalled CDNs fail over rapidly instead of hanging forever on mobile!
+    let timeoutId = window.setTimeout(() => controller?.abort(), isSameOrigin ? 20000 : 8000);
+    const bumpWatchdog = () => {
+      window.clearTimeout(timeoutId);
+      timeoutId = window.setTimeout(() => controller?.abort(), 12000);
+    };
+
     try {
-      const resp = await fetch(url, { mode: 'cors' });
+      const resp = await fetch(url, {
+        mode: isSameOrigin ? 'same-origin' : 'cors',
+        signal: controller?.signal,
+      });
       if (!resp.ok) throw new Error(`HTTP ${resp.status} for ${url}`);
+      bumpWatchdog();
       const contentLen = Number(resp.headers.get('content-length') || 0);
       const total = contentLen > 0 ? contentLen : expectedBytes;
 
@@ -105,6 +119,7 @@ async function fetchBinaryWithCache(
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
+          bumpWatchdog();
           if (value) {
             chunks.push(value);
             loaded += value.byteLength;
@@ -121,6 +136,7 @@ async function fetchBinaryWithCache(
         bytes = new Uint8Array(await resp.arrayBuffer());
         onBytes(bytes.byteLength, bytes.byteLength);
       }
+      window.clearTimeout(timeoutId);
 
       if (bytes.byteLength < 100_000) {
         throw new Error(`Truncated model (${bytes.byteLength}B) from ${url}`);
@@ -144,6 +160,7 @@ async function fetchBinaryWithCache(
 
       return bytes;
     } catch (err) {
+      window.clearTimeout(timeoutId);
       lastErr = err;
     }
   }
@@ -233,21 +250,23 @@ export class RtmPoseHandEngine {
     const fastlyDet = 'https://fastly.jsdelivr.net/gh/fruitrabbit/pop-balloon-smash@gh-pages/models/rtmdet_hand.onnx';
     const fastlyPose = 'https://fastly.jsdelivr.net/gh/fruitrabbit/pop-balloon-smash@gh-pages/models/rtmpose_hand5_int8.onnx';
 
+    // Same-origin FIRST: reuses existing HTTP/2 TLS connection with zero CORS/ITP stalls on iPhone Safari,
+    // with fastly + jsdelivr CDN fallbacks if ever needed!
     const isGitHubPages = window.location.hostname.endsWith('.github.io');
     return isGitHubPages
       ? {
           wasmPrefixes: [
-            'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/',
-            'https://fastly.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/',
             undefined,
+            'https://fastly.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/',
+            'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/',
           ],
-          detUrls: [jsdDet, fastlyDet, localDet],
-          poseUrls: [jsdPose, fastlyPose, localPose],
+          detUrls: [localDet, fastlyDet, jsdDet],
+          poseUrls: [localPose, fastlyPose, jsdPose],
         }
       : {
-          wasmPrefixes: [undefined, 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/'],
-          detUrls: [localDet, jsdDet],
-          poseUrls: [localPose, jsdPose],
+          wasmPrefixes: [undefined, 'https://fastly.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/'],
+          detUrls: [localDet, fastlyDet],
+          poseUrls: [localPose, fastlyPose],
         };
   }
 
@@ -317,10 +336,9 @@ export class RtmPoseHandEngine {
             executionProviders: ['wasm'],
             graphOptimizationLevel: 'all',
           };
-          const [detSess, poseSess] = await Promise.all([
-            ort.InferenceSession.create(detBytes, opts),
-            ort.InferenceSession.create(poseBytes, opts),
-          ]);
+          const detSess = await ort.InferenceSession.create(detBytes, opts);
+          this.emitProgress(97);
+          const poseSess = await ort.InferenceSession.create(poseBytes, opts);
           this.detSession = detSess;
           this.poseSession = poseSess;
           this.emitProgress(100);

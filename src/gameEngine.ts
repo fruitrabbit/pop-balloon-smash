@@ -133,7 +133,11 @@ export class GameEngine {
     if (this.rafId !== null) return;
     this.lastFrameMs = performance.now();
     const tick = (nowMs: number) => {
-      this.step(nowMs);
+      try {
+        this.step(nowMs);
+      } catch (err) {
+        console.error('[POP! GameEngine] Frame error recovered:', err);
+      }
       this.rafId = requestAnimationFrame(tick);
     };
     this.rafId = requestAnimationFrame(tick);
@@ -455,12 +459,13 @@ export class GameEngine {
     // 4. Update particles, stains, reaction faces, popups
     this.updateEffects(dt);
 
-    // 5. Render frame
+    // 5. Render frame — display live camera IMMEDIATELY once stream has video dimensions
+    // (never hide the iPhone/desktop camera while the AI model is still downloading!)
     const video = this.tracker.getVideo();
     const hasVideo =
       !this.tracker.isMouseFallback() &&
-      this.tracker.getStatus().state === 'ready' &&
-      video.readyState >= 2;
+      this.phase !== 'standby' &&
+      this.tracker.hasLiveStream();
 
     this.renderer.render({
       width: this.width,
@@ -616,9 +621,10 @@ export class GameEngine {
     const hasLiveVideo =
       !this.tracker.isMouseFallback() &&
       this.phase !== 'standby' &&
+      this.tracker.hasLiveStream() &&
       video &&
-      video.readyState >= 2 &&
-      video.videoWidth > 0;
+      video.videoWidth > 0 &&
+      video.videoHeight > 0;
 
     if (hasLiveVideo) {
       const rect = getVideoCoverRect(video.videoWidth, video.videoHeight, this.width, this.height);

@@ -11,8 +11,8 @@
   </head>
   <body>
     <div id="app" class="app-shell">
-      <!-- Hidden raw webcam stream (drawn mirrored/aligned onto the canvas; iOS Safari playsinline compatible) -->
-      <video id="webcam" playsinline webkit-playsinline="true" muted autoplay class="hidden-video"></video>
+      <!-- Live hardware-composited camera stage layer (positioned 1:1 with getVideoCoverRect behind transparent canvas for instant iPhone Safari playback) -->
+      <video id="webcam" playsinline webkit-playsinline="true" muted autoplay class="camera-stage-video"></video>
 
       <!-- Full-bleed interactive game canvas -->
       <canvas id="game-canvas" class="game-canvas"></canvas>
